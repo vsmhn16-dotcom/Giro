@@ -176,8 +176,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         try {
             port.open(connection)
             port.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
-            port.dtr = true
-            port.rts = true
+            // НЕ чіпаємо DTR/RTS: на ESP32-S3 (нативний USB CDC) ці лінії апаратно
+            // прив'язані до GPIO0/EN і будь-яка їхня зміна скидає чіп у завантажувач.
         } catch (e: Exception) {
             setStatus("USB: помилка відкриття - ${e.message}")
             return

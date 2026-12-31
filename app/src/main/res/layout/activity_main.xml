@@ -53,20 +53,6 @@
                     android:layout_height="260dp"
                     android:layout_marginTop="8dp" />
 
-                <Button
-                    android:id="@+id/btnInvert0"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Перевернути"
-                    android:layout_marginTop="8dp" />
-
-                <Button
-                    android:id="@+id/btnUnstick0"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Розблокувати A"
-                    android:layout_marginTop="8dp" />
-
                 <TextView
                     android:id="@+id/tvHall0"
                     android:layout_width="wrap_content"
@@ -95,20 +81,6 @@
                     android:layout_height="260dp"
                     android:layout_marginTop="8dp" />
 
-                <Button
-                    android:id="@+id/btnInvert1"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Перевернути"
-                    android:layout_marginTop="8dp" />
-
-                <Button
-                    android:id="@+id/btnUnstick1"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Розблокувати B"
-                    android:layout_marginTop="8dp" />
-
                 <TextView
                     android:id="@+id/tvHall1"
                     android:layout_width="wrap_content"
@@ -119,35 +91,182 @@
             </LinearLayout>
         </LinearLayout>
 
-        <Button
-            android:id="@+id/btnSwap"
+        <!-- Спойлер: кнопки, що раніше стояли під стіками -->
+        <TextView
+            android:id="@+id/headerSticksButtons"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Поміняти стіки місцями"
-            android:layout_marginTop="16dp" />
-
-        <CheckBox
-            android:id="@+id/cbFoot"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Нога є (слово5)"
             android:textColor="@color/text"
-            android:checked="true"
-            android:layout_marginTop="12dp" />
+            android:textSize="15sp"
+            android:text="▸ Кнопки керування стіками"
+            android:padding="8dp"
+            android:layout_marginTop="12dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <LinearLayout
+            android:id="@+id/containerSticksButtons"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:weightSum="2">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:gravity="center_horizontal">
+
+                    <Button
+                        android:id="@+id/btnInvert0"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Перевернути"
+                        android:layout_marginTop="8dp" />
+
+                    <Button
+                        android:id="@+id/btnUnstick0"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Розблокувати A"
+                        android:layout_marginTop="8dp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:gravity="center_horizontal">
+
+                    <Button
+                        android:id="@+id/btnInvert1"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Перевернути"
+                        android:layout_marginTop="8dp" />
+
+                    <Button
+                        android:id="@+id/btnUnstick1"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Розблокувати B"
+                        android:layout_marginTop="8dp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnSwap"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Поміняти стіки місцями"
+                android:layout_marginTop="12dp" />
+
+            <CheckBox
+                android:id="@+id/cbFoot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Нога є (слово5)"
+                android:textColor="@color/text"
+                android:checked="true"
+                android:layout_marginTop="12dp" />
+        </LinearLayout>
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:textColor="@color/text"
             android:text="Плавний газ (крок/кадр)"
-            android:layout_marginTop="12dp" />
+            android:layout_marginTop="16dp" />
 
-        <EditText
-            android:id="@+id/etSmooth"
-            android:layout_width="120dp"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:inputType="number"
-            android:text="20" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <EditText
+                android:id="@+id/etSmooth"
+                android:layout_width="120dp"
+                android:layout_height="wrap_content"
+                android:inputType="number"
+                android:text="20" />
+
+            <Button
+                android:id="@+id/btnApplySmooth"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Застосувати"
+                android:layout_marginStart="12dp" />
+        </LinearLayout>
+
+        <!-- Спойлер: налаштування Bluetooth -->
+        <TextView
+            android:id="@+id/headerBle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text"
+            android:textSize="15sp"
+            android:text="▸ Налаштування Bluetooth"
+            android:padding="8dp"
+            android:layout_marginTop="16dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <LinearLayout
+            android:id="@+id/containerBle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvBleStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:textSize="14sp"
+                android:text="BLE: не підключено"
+                android:layout_marginTop="8dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginTop="8dp">
+
+                <Button
+                    android:id="@+id/btnBleScan"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Сканувати BLE" />
+
+                <Button
+                    android:id="@+id/btnBleDisconnect"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:text="Відключити BLE" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/llBleDevices"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:layout_marginTop="8dp" />
+        </LinearLayout>
 
     </LinearLayout>
 </ScrollView>

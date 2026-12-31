@@ -100,8 +100,133 @@
             android:textSize="16sp"
             android:gravity="center_horizontal"
             android:minLines="2"
-            android:text="Гіроплата: немає даних від плати"
+            android:text="Гіроплати: немає даних від плати"
             android:layout_marginTop="12dp" />
+
+        <CheckBox
+            android:id="@+id/cbFoot"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:text="Нога є (мотори увімкнено)"
+            android:textColor="@color/text"
+            android:textSize="18sp"
+            android:checked="false"
+            android:layout_marginTop="8dp" />
+
+        <TextView
+            android:id="@+id/tvNotice"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="#FFB74D"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <!-- Спойлер: режим роботи -->
+        <TextView
+            android:id="@+id/headerMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text"
+            android:textSize="15sp"
+            android:text="▸ Режим: немає даних від плати"
+            android:padding="8dp"
+            android:layout_marginTop="8dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <LinearLayout
+            android:id="@+id/containerMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <RadioGroup
+                android:id="@+id/rgMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content">
+
+                <RadioButton
+                    android:id="@+id/rbMode1"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:text="Заводський, 2 гіроплати" />
+
+                <RadioButton
+                    android:id="@+id/rbMode2"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:text="Заводський, 1 гіроплата на 2 колеса" />
+
+                <RadioButton
+                    android:id="@+id/rbMode3"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:text="1 гіроплата + стіки" />
+
+                <RadioButton
+                    android:id="@+id/rbMode0"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:text="Ручний, без гіроплат" />
+            </RadioGroup>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Стік до упору додає, градусів (0.1 - 10)"
+                android:layout_marginTop="12dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <EditText
+                    android:id="@+id/etMix"
+                    android:layout_width="120dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="numberDecimal"
+                    android:text="1.0" />
+
+                <Button
+                    android:id="@+id/btnApplyMix"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Застосувати"
+                    android:layout_marginStart="12dp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Для режимів з 1 гіроплатою:"
+                android:layout_marginTop="12dp" />
+
+            <CheckBox
+                android:id="@+id/cbSource1"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Керує гіроплата B (GPIO4), а не A (GPIO1)" />
+
+            <CheckBox
+                android:id="@+id/cbMirror"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Іншому колесу кут з протилежним знаком" />
+        </LinearLayout>
 
         <!-- Спойлер: кнопки, що раніше стояли під стіками -->
         <TextView
@@ -182,14 +307,6 @@
                 android:text="Поміняти стіки місцями"
                 android:layout_marginTop="12dp" />
 
-            <CheckBox
-                android:id="@+id/cbFoot"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Нога є (слово5)"
-                android:textColor="@color/text"
-                android:checked="true"
-                android:layout_marginTop="12dp" />
         </LinearLayout>
 
         <TextView

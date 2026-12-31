@@ -68,7 +68,13 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private const val BLE_MAX_QUEUED_COMMANDS = 16
         // кут гіроплати: близько 44 одиниць на градус
         private const val GYRO_UNITS_PER_DEGREE = 44.0
-        private const val GYRO_STALE_MS = 1500L
+        private const val BOARD_SILENT_MS = 2500L
+
+        // індекс = номер режиму в прошивці
+        private val MODE_NAMES = listOf(
+            "ручний, без гіроплат", "заводський, 2 гіроплати",
+            "заводський, 1 гіроплата", "1 гіроплата + стіки"
+        )
 
         private const val BLE_RECONNECT_ATTEMPTS = 10
         private const val BLE_RECONNECT_DELAY_MS = 500L
@@ -80,6 +86,10 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private fun cmdFoot(on: Boolean) = "F:${if (on) 1 else 0}\n"
         private fun cmdSmooth(v: Int) = "G:$v\n"
         private fun cmdUnstick(ch: Int) = "U$ch\n"
+        private fun cmdMode(m: Int) = "M:$m\n"
+        private fun cmdMix(tenths: Int) = "D:$tenths\n"
+        private fun cmdSource(second: Boolean) = "K:${if (second) 1 else 0}\n"
+        private fun cmdMirror(on: Boolean) = "V:${if (on) 1 else 0}\n"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -125,8 +135,20 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
 
     private lateinit var tvBoardInfo: TextView
 
-    // Плата мовчить - старий кут на екрані лишати не можна
-    private val gyroStaleTask = Runnable { binding.tvGyro.text = "Гіроплата: немає даних від плати" }
+    private val gyroText = arrayOf("Гіро A: ...", "Гіро B: ...")
+    private var modeTitle = "Режим: немає даних від плати"
+    private var shownMix = -1
+    private var shownSmooth = -1
+    private val hideNoticeTask = Runnable { binding.tvNotice.visibility = View.GONE }
+    private var syncingFromBoard = false   // елементи міняє плата, а не палець
+    private lateinit var modeButtons: List<View>
+
+    // Плата мовчить - старі значення на екрані лишати не можна
+    private val boardSilentTask = Runnable {
+        binding.tvGyro.text = "Гіроплати: немає даних від плати"
+        modeTitle = "Режим: немає даних від плати"
+        refreshModeHeader()
+    }
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -191,7 +213,36 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.btnSwap.setOnClickListener { writeLine(CMD_SWAP) }
         binding.btnUnstick0.setOnClickListener { writeLine(cmdUnstick(0)) }
         binding.btnUnstick1.setOnClickListener { writeLine(cmdUnstick(1)) }
-        binding.cbFoot.setOnCheckedChangeListener { _, checked -> writeLine(cmdFoot(checked)) }
+        // Android не повинен сам відновлювати ці елементи: їхній стан знає тільки плата
+        listOf(
+            binding.cbFoot, binding.rbMode0, binding.rbMode1, binding.rbMode2, binding.rbMode3,
+            binding.rgMode, binding.cbSource1, binding.cbMirror
+        ).forEach { it.isSaveEnabled = false }
+
+        // Команда йде лише від пальця. Потім плата надсилає свій стан, і екран показує його.
+        binding.cbFoot.setOnCheckedChangeListener { _, checked ->
+            if (!syncingFromBoard) writeLine(cmdFoot(checked))
+        }
+        modeButtons = listOf(binding.rbMode0, binding.rbMode1, binding.rbMode2, binding.rbMode3)
+        binding.rgMode.setOnCheckedChangeListener { _, id ->
+            val m = modeButtons.indexOfFirst { it.id == id }
+            if (!syncingFromBoard && m >= 0) writeLine(cmdMode(m))
+        }
+        binding.cbSource1.setOnCheckedChangeListener { _, checked ->
+            if (!syncingFromBoard) writeLine(cmdSource(checked))
+        }
+        binding.cbMirror.setOnCheckedChangeListener { _, checked ->
+            if (!syncingFromBoard) writeLine(cmdMirror(checked))
+        }
+        binding.btnApplyMix.setOnClickListener {
+            val degrees = binding.etMix.text.toString().replace(',', '.').toDoubleOrNull()
+            if (degrees != null && degrees in 0.1..10.0) {
+                writeLine(cmdMix(Math.round(degrees * 10).toInt()))
+                Toast.makeText(this, "Поправка: до $degrees°", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Введи число від 0.1 до 10", Toast.LENGTH_SHORT).show()
+            }
+        }
 
         binding.etSmooth.setOnEditorActionListener { v, _, _ ->
             val value = v.text.toString().toIntOrNull()
@@ -212,6 +263,11 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         // спойлери
         binding.headerSticksButtons.setOnClickListener {
             toggleSpoiler(binding.containerSticksButtons, binding.headerSticksButtons, "Кнопки керування стіками")
+        }
+        binding.headerMode.setOnClickListener {
+            binding.containerMode.visibility =
+                if (binding.containerMode.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            refreshModeHeader()
         }
         binding.headerBle.setOnClickListener {
             toggleSpoiler(binding.containerBle, binding.headerBle, "Налаштування Bluetooth")
@@ -255,7 +311,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacks(resendTask)
-        mainHandler.removeCallbacks(gyroStaleTask)
+        mainHandler.removeCallbacks(boardSilentTask)
+        mainHandler.removeCallbacks(hideNoticeTask)
         stopBleScan()
         unregisterReceiver(permissionReceiver)
         closeConnection()
@@ -370,8 +427,14 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 setHall(binding.tvHall0, parts[0])
                 setHall(binding.tvHall1, parts[1])
             }
-        } else if (line.startsWith("R:")) {
-            showGyro(line.substring(2))
+        } else if (line.startsWith("R0:")) {
+            showGyro(0, line.substring(3))
+        } else if (line.startsWith("R1:")) {
+            showGyro(1, line.substring(3))
+        } else if (line.startsWith("C:")) {
+            showConfig(line.substring(2))
+        } else if (line.startsWith("E:")) {
+            showNotice(line.substring(2))
         } else if (line.startsWith("S:")) {
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
             if (v.size == 4) {
@@ -381,19 +444,71 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
     }
 
-    // "кут,нога,кадрів за секунду,пошкоджених" або "x", коли гіроплати не чути
-    private fun showGyro(data: String) {
-        if (data == "x") {
-            binding.tvGyro.text = "Гіроплата: немає сигналу на GPIO1"
+    // "кут,нога,кадрів за секунду,втрат ритму" або "x", коли гіроплати не чути
+    private fun showGyro(index: Int, data: String) {
+        val name = if (index == 0) "A" else "B"
+        gyroText[index] = if (data == "x") {
+            "Гіро $name: немає сигналу"
         } else {
             val v = data.split(",").map { it.toIntOrNull() ?: return }
             if (v.size != 4) return
             val degrees = String.format(Locale.US, "%.1f", v[0] / GYRO_UNITS_PER_DEGREE)
-            binding.tvGyro.text = "Гіроплата: $degrees° (${v[0]}), нога ${if (v[1] == 1) "є" else "нема"}\n" +
-                "кадрів/с: ${v[2]}, пошкоджених: ${v[3]}"
+            "Гіро $name: $degrees°, нога ${if (v[1] == 1) "є" else "нема"}, ${v[2]} к/с, збоїв ${v[3]}"
         }
-        mainHandler.removeCallbacks(gyroStaleTask)
-        mainHandler.postDelayed(gyroStaleTask, GYRO_STALE_MS)
+        binding.tvGyro.text = gyroText.joinToString("\n")
+        boardDataReceived()
+    }
+
+    private fun boardDataReceived() {
+        mainHandler.removeCallbacks(boardSilentTask)
+        mainHandler.postDelayed(boardSilentTask, BOARD_SILENT_MS)
+    }
+
+    // Стан плати: режим,галочка ноги,десяті градуса,гіроплата,знак іншого колеса,плавний газ.
+    // Плата головна: елементи на екрані показують те, що насправді діє в ній.
+    private fun showConfig(data: String) {
+        val v = data.split(",").map { it.toIntOrNull() ?: return }
+        if (v.size != 6 || v[0] !in MODE_NAMES.indices) return
+        boardDataReceived()
+
+        syncingFromBoard = true
+        binding.rgMode.check(modeButtons[v[0]].id)
+        binding.cbFoot.isChecked = v[1] == 1
+        binding.cbSource1.isChecked = v[3] == 1
+        binding.cbMirror.isChecked = v[4] == 1
+        syncingFromBoard = false
+
+        modeTitle = "Режим: ${MODE_NAMES[v[0]]}"
+        refreshModeHeader()
+        // числа міняємо лише коли вони змінились у платі, щоб не заважати друкувати
+        if (v[2] != shownMix) {
+            shownMix = v[2]
+            binding.etMix.setText(String.format(Locale.US, "%.1f", v[2] / 10.0))
+        }
+        if (v[5] != shownSmooth) {
+            shownSmooth = v[5]
+            binding.etSmooth.setText(v[5].toString())
+        }
+        if (v[1] == 1) binding.tvNotice.visibility = View.GONE
+    }
+
+    private fun refreshModeHeader() {
+        val open = binding.containerMode.visibility == View.VISIBLE
+        binding.headerMode.text = (if (open) "▾ " else "▸ ") + modeTitle
+    }
+
+    private fun showNotice(code: String) {
+        binding.tvNotice.text = when (code) {
+            "1" -> "Спершу зніми галочку \"нога є\" і зійди з гіроборда, потім міняй режим"
+            "2" -> "Не увімкнено: нахил понад 15°. Постав рівно і спробуй ще раз"
+            "3" -> "Мотори вимкнено: нахил понад 30°, робот упав"
+            "4" -> "Мотори вимкнено: немає сигналу потрібної гіроплати"
+            else -> return
+        }
+        binding.tvNotice.visibility = View.VISIBLE
+        mainHandler.removeCallbacks(hideNoticeTask)
+        // відмови зникають самі, а причина зупинки лишається до наступного увімкнення
+        if (code == "1" || code == "2") mainHandler.postDelayed(hideNoticeTask, 8000)
     }
 
     // коди esp_reset_reason() з прошивки

@@ -43,6 +43,7 @@ import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -65,6 +66,10 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         // якщо Android так і не підтвердив запис - вважаємо його втраченим і йдемо далі
         private const val BLE_WRITE_TIMEOUT_MS = 500L
         private const val BLE_MAX_QUEUED_COMMANDS = 16
+        // кут гіроплати: близько 44 одиниць на градус
+        private const val GYRO_UNITS_PER_DEGREE = 44.0
+        private const val GYRO_STALE_MS = 1500L
+
         private const val BLE_RECONNECT_ATTEMPTS = 10
         private const val BLE_RECONNECT_DELAY_MS = 500L
 
@@ -119,6 +124,9 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     private var bleSticksLocked = false
 
     private lateinit var tvBoardInfo: TextView
+
+    // Плата мовчить - старий кут на екрані лишати не можна
+    private val gyroStaleTask = Runnable { binding.tvGyro.text = "Гіроплата: немає даних від плати" }
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -247,6 +255,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacks(resendTask)
+        mainHandler.removeCallbacks(gyroStaleTask)
         stopBleScan()
         unregisterReceiver(permissionReceiver)
         closeConnection()
@@ -361,6 +370,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 setHall(binding.tvHall0, parts[0])
                 setHall(binding.tvHall1, parts[1])
             }
+        } else if (line.startsWith("R:")) {
+            showGyro(line.substring(2))
         } else if (line.startsWith("S:")) {
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
             if (v.size == 4) {
@@ -368,6 +379,21 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                     "Захист 300 мс спрацював: A - ${v[2]}, B - ${v[3]}"
             }
         }
+    }
+
+    // "кут,нога,кадрів за секунду,пошкоджених" або "x", коли гіроплати не чути
+    private fun showGyro(data: String) {
+        if (data == "x") {
+            binding.tvGyro.text = "Гіроплата: немає сигналу на GPIO1"
+        } else {
+            val v = data.split(",").map { it.toIntOrNull() ?: return }
+            if (v.size != 4) return
+            val degrees = String.format(Locale.US, "%.1f", v[0] / GYRO_UNITS_PER_DEGREE)
+            binding.tvGyro.text = "Гіроплата: $degrees° (${v[0]}), нога ${if (v[1] == 1) "є" else "нема"}\n" +
+                "кадрів/с: ${v[2]}, пошкоджених: ${v[3]}"
+        }
+        mainHandler.removeCallbacks(gyroStaleTask)
+        mainHandler.postDelayed(gyroStaleTask, GYRO_STALE_MS)
     }
 
     // коди esp_reset_reason() з прошивки

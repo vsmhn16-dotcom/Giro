@@ -13,7 +13,6 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
@@ -23,11 +22,14 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
@@ -56,6 +58,15 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private val NUS_RX_UUID: UUID = UUID.fromString("6e400002-b5a3-f393-e9a9-e50e24dcca9e")
         private val NUS_TX_UUID: UUID = UUID.fromString("6e400003-b5a3-f393-e9a9-e50e24dcca9e")
         private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        // ім'я, з яким плата рекламує себе по BLE (BLEDevice::init у прошивці)
+        private const val BLE_DEVICE_NAME = "GyroBalance"
+        private const val BLE_SCAN_MS = 10_000L
+        // якщо Android так і не підтвердив запис - вважаємо його втраченим і йдемо далі
+        private const val BLE_WRITE_TIMEOUT_MS = 500L
+        private const val BLE_MAX_QUEUED_COMMANDS = 16
+        private const val BLE_RECONNECT_ATTEMPTS = 10
+        private const val BLE_RECONNECT_DELAY_MS = 500L
 
         // команди -> прошивка ESP32 (однакові і для USB, і для BLE)
         private fun cmdStick(ch: Int, value: Int) = "A$ch:$value\n"
@@ -86,7 +97,28 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     private var bleRxChar: BluetoothGattCharacteristic? = null
     private var bleScanning = false
     private val bleRxLineBuffer = StringBuilder()
-    private val bleFoundDevices = linkedMapOf<String, BluetoothDevice>()
+    private val bleShownDevices = mutableSetOf<String>()   // адреси, для яких уже є кнопка
+    private val bleSeenAddresses = mutableSetOf<String>()  // усі BLE-пристрої поруч (для діагностики)
+    private var bleBoardSeen = false
+    private val bleStopScanTask = Runnable { stopBleScan() }
+
+    // Черга BLE-записів. Android приймає наступний запис лише після завершення
+    // попереднього, тому одночасно "в польоті" завжди тільки один пакет.
+    // Уся робота з цими полями - тільки в головному потоці.
+    private val bleCommandQueue = ArrayDeque<String>()
+    private var bleSticksPending = false
+    private var bleWriteInFlight = false
+    private var bleWriteStartedAt = 0L
+
+    // Автоматичне перепідключення після обриву
+    private var bleDevice: BluetoothDevice? = null
+    private var bleReconnectsLeft = 0
+    private val bleReconnectTask = Runnable { bleDevice?.let { openBle(it) } }
+
+    // Після (пере)підключення колеса не рушать, поки обидва стіки не побувають у центрі
+    private var bleSticksLocked = false
+
+    private lateinit var tvBoardInfo: TextView
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -94,7 +126,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         if (results.values.all { it }) {
             startBleScan()
         } else {
-            setBleStatus("BLE: немає дозволів")
+            setBleStatus("BLE: немає дозволу. Дай його застосунку GyroRemote в налаштуваннях телефону")
         }
     }
 
@@ -116,8 +148,9 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     // захищає від втрати пакету і від "застиглого" значення при утриманні стіка
     private val resendTask = object : Runnable {
         override fun run() {
-            writeLine(cmdStick(0, lastStick0))
-            writeLine(cmdStick(1, lastStick1))
+            writeUsb(cmdStick(0, lastStick0))
+            writeUsb(cmdStick(1, lastStick1))
+            sendSticksBle()
             mainHandler.postDelayed(this, 100)
         }
     }
@@ -136,11 +169,13 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
 
         binding.joystick0.onValueChanged = { v ->
             lastStick0 = v
-            writeLine(cmdStick(0, v))
+            writeUsb(cmdStick(0, v))
+            sendSticksBle()
         }
         binding.joystick1.onValueChanged = { v ->
             lastStick1 = v
-            writeLine(cmdStick(1, v))
+            writeUsb(cmdStick(1, v))
+            sendSticksBle()
         }
 
         binding.btnInvert0.setOnClickListener { writeLine(cmdInvert(0)) }
@@ -174,12 +209,19 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             toggleSpoiler(binding.containerBle, binding.headerBle, "Налаштування Bluetooth")
         }
 
+        // рядок зі станом плати під статусом BLE
+        tvBoardInfo = TextView(this)
+        tvBoardInfo.setTextColor(binding.tvBleStatus.currentTextColor)
+        binding.containerBle.addView(tvBoardInfo, 1)
+
         // BLE кнопки
         binding.btnBleScan.setOnClickListener {
             if (bluetoothAdapter?.isEnabled != true) {
                 setBleStatus("BLE: увімкни Bluetooth в налаштуваннях телефону")
                 return@setOnClickListener
             }
+            clearBleDeviceList()
+            showPairedBoard()
             if (hasBlePermissions()) {
                 startBleScan()
             } else {
@@ -205,6 +247,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacks(resendTask)
+        stopBleScan()
         unregisterReceiver(permissionReceiver)
         closeConnection()
         disconnectBle()
@@ -318,7 +361,23 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 setHall(binding.tvHall0, parts[0])
                 setHall(binding.tvHall1, parts[1])
             }
+        } else if (line.startsWith("S:")) {
+            val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
+            if (v.size == 4) {
+                tvBoardInfo.text = "Плата: працює ${v[1]} с, запуск: ${resetReasonText(v[0])}\n" +
+                    "Захист 300 мс спрацював: A - ${v[2]}, B - ${v[3]}"
+            }
         }
+    }
+
+    // коди esp_reset_reason() з прошивки
+    private fun resetReasonText(code: Int): String = when (code) {
+        1 -> "увімкнення живлення"
+        3 -> "програмний перезапуск"
+        4, 5, 6, 7 -> "ЗБІЙ ПРОГРАМИ (код $code)"
+        9 -> "ПРОСІЛО ЖИВЛЕННЯ"
+        11 -> "через USB"
+        else -> "код $code"
     }
 
     private fun setHall(view: TextView, value: String) {
@@ -328,6 +387,11 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     // ==================== Відправка команд (USB + BLE одночасно) ====================
 
     private fun writeLine(s: String) {
+        writeUsb(s)
+        queueBleCommand(s)
+    }
+
+    private fun writeUsb(s: String) {
         val port = serialPort
         if (port != null) {
             try {
@@ -336,7 +400,6 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 // кабель висмикнули чи щось зависло - просто ігноруємо цей пакет
             }
         }
-        writeBle(s)
     }
 
     // ==================== BLE ====================
@@ -355,120 +418,257 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
     }
 
+    // Android 11 і старші не віддають результатів BLE-сканування, коли в телефоні
+    // вимкнена геолокація. Помилки при цьому немає - список просто порожній.
+    private fun isLocationNeededButOff(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return false
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            !lm.isLocationEnabled
+        } else {
+            !lm.isProviderEnabled(LocationManager.GPS_PROVIDER) &&
+                !lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }
+    }
+
+    private fun clearBleDeviceList() {
+        bleShownDevices.clear()
+        binding.llBleDevices.removeAllViews()
+    }
+
+    private fun addBleDeviceButton(device: BluetoothDevice, label: String) {
+        if (!bleShownDevices.add(device.address)) return
+        val btn = Button(this)
+        btn.text = label
+        btn.setOnClickListener {
+            stopBleScan()
+            connectBle(device)
+        }
+        binding.llBleDevices.addView(btn)
+    }
+
+    // Плату, вже збережену в налаштуваннях телефону, можна підключити без сканування.
+    @SuppressLint("MissingPermission")
+    private fun showPairedBoard() {
+        try {
+            bluetoothAdapter?.bondedDevices
+                ?.filter { it.name == BLE_DEVICE_NAME }
+                ?.forEach { addBleDeviceButton(it, "$BLE_DEVICE_NAME - збережений (${it.address})") }
+        } catch (_: SecurityException) {
+            // Android 12+: дозволу ще немає, кнопка з'явиться після сканування
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun startBleScan() {
+        stopBleScan()
+        showPairedBoard()
+
+        if (isLocationNeededButOff()) {
+            setBleStatus("BLE: увімкни геолокацію (GPS) і натисни \"Сканувати\" ще раз. Без неї Android не показує BLE-пристрої")
+            Toast.makeText(this, "Увімкни геолокацію", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+            } catch (_: Exception) {
+            }
+            return
+        }
+
         val scanner = bluetoothAdapter?.bluetoothLeScanner
         if (scanner == null) {
             setBleStatus("BLE: адаптер недоступний")
             return
         }
         bleScanner = scanner
-        bleFoundDevices.clear()
-        binding.llBleDevices.removeAllViews()
+        bleSeenAddresses.clear()
+        bleBoardSeen = false
         setBleStatus("BLE: сканування...")
 
-        val filter = ScanFilter.Builder()
-            .setServiceUuid(ParcelUuid(NUS_SERVICE_UUID))
-            .build()
+        // Без апаратного фільтра: плату впізнаємо самі, за сервісом або за ім'ям.
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
         bleScanning = true
-        scanner.startScan(listOf(filter), settings, bleScanCallback)
-        mainHandler.postDelayed({ stopBleScan() }, 8000)
+        try {
+            scanner.startScan(null, settings, bleScanCallback)
+        } catch (e: Exception) {
+            bleScanning = false
+            setBleStatus("BLE: сканування не запустилось - ${e.message}")
+            return
+        }
+        mainHandler.postDelayed(bleStopScanTask, BLE_SCAN_MS)
     }
 
     @SuppressLint("MissingPermission")
     private fun stopBleScan() {
+        mainHandler.removeCallbacks(bleStopScanTask)
         if (!bleScanning) return
         bleScanning = false
         try {
             bleScanner?.stopScan(bleScanCallback)
         } catch (_: Exception) {
         }
-        if (bleFoundDevices.isEmpty()) {
-            setBleStatus("BLE: нічого не знайдено")
-        } else {
-            setBleStatus("BLE: оберіть пристрій зі списку")
-        }
+        setBleStatus(
+            when {
+                bleBoardSeen -> "BLE: плату знайдено, натисни на неї в списку"
+                bleSeenAddresses.isEmpty() ->
+                    "BLE: не видно жодного пристрою. Перевір геолокацію і дозвіл для застосунку"
+                else ->
+                    "BLE: $BLE_DEVICE_NAME не видно (інших пристроїв поруч: ${bleSeenAddresses.size}). " +
+                        "Перевір живлення плати або натисни на ній RESET"
+            }
+        )
     }
 
     private val bleScanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
-            if (bleFoundDevices.containsKey(device.address)) return
-            bleFoundDevices[device.address] = device
-            val label = (device.name ?: "BLE пристрій") + " (${device.address})"
+            val name = result.scanRecord?.deviceName ?: device.name
+            val hasService = result.scanRecord?.serviceUuids?.contains(ParcelUuid(NUS_SERVICE_UUID)) == true
+            val isBoard = hasService || name == BLE_DEVICE_NAME
             mainHandler.post {
-                val btn = Button(this@MainActivity)
-                btn.text = label
-                btn.setOnClickListener {
-                    stopBleScan()
-                    connectBle(device)
+                if (!bleScanning) return@post
+                bleSeenAddresses.add(device.address)
+                if (isBoard) {
+                    bleBoardSeen = true
+                    addBleDeviceButton(device, "${name ?: "BLE пристрій"} (${device.address})")
+                    setBleStatus("BLE: плату знайдено, натисни на неї в списку")
                 }
-                binding.llBleDevices.addView(btn)
             }
         }
 
         override fun onScanFailed(errorCode: Int) {
-            bleScanning = false
-            setBleStatus("BLE: помилка сканування ($errorCode)")
+            mainHandler.post {
+                bleScanning = false
+                mainHandler.removeCallbacks(bleStopScanTask)
+                setBleStatus("BLE: помилка сканування ($errorCode)")
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun connectBle(device: BluetoothDevice) {
         disconnectBle()
+        bleDevice = device
+        openBle(device)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openBle(device: BluetoothDevice) {
         setBleStatus("BLE: підключення...")
-        bleGatt = device.connectGatt(this, false, bleGattCallback)
+        // TRANSPORT_LE обов'язково: ESP32-S3 не має звичайного (Classic) Bluetooth
+        bleGatt = device.connectGatt(this, false, bleGattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
     @SuppressLint("MissingPermission")
     private fun disconnectBle() {
+        mainHandler.removeCallbacks(bleReconnectTask)
+        bleDevice = null
+        bleReconnectsLeft = 0
         try {
             bleGatt?.disconnect()
             bleGatt?.close()
         } catch (_: Exception) {
         }
         bleGatt = null
-        bleRxChar = null
+        resetBleLink()
         setBleStatus("BLE: відключено")
     }
 
+    private fun resetBleLink() {
+        bleRxChar = null
+        bleCommandQueue.clear()
+        bleSticksPending = false
+        bleWriteInFlight = false
+        bleRxLineBuffer.setLength(0)
+    }
+
+    // Канал готовий: з цього моменту черга може писати в плату.
+    @SuppressLint("MissingPermission")
+    private fun onBleReady(gatt: BluetoothGatt) {
+        if (gatt !== bleGatt || bleRxChar != null) return
+        val rx = gatt.getService(NUS_SERVICE_UUID)?.getCharacteristic(NUS_RX_UUID)
+        if (rx == null) {
+            setBleStatus("BLE: у пристрою немає каналу команд")
+            return
+        }
+        bleRxChar = rx
+        bleReconnectsLeft = BLE_RECONNECT_ATTEMPTS
+        bleSticksLocked = lastStick0 != 0 || lastStick1 != 0
+        gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+        setBleStatus("BLE: підключено (${gatt.device.name ?: gatt.device.address})")
+    }
+
+    // Колбеки приходять з фонового потоку, тому все переносимо в головний.
     private val bleGattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                setBleStatus("BLE: з'єднано, пошук сервісів...")
-                gatt.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                setBleStatus("BLE: з'єднання втрачено")
-                bleRxChar = null
+            mainHandler.post {
+                if (gatt !== bleGatt) return@post // відповідь від старого підключення
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    setBleStatus("BLE: з'єднано, пошук сервісів...")
+                    gatt.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    gatt.close()
+                    bleGatt = null
+                    resetBleLink()
+                    if (bleReconnectsLeft > 0) {
+                        val attempt = BLE_RECONNECT_ATTEMPTS - bleReconnectsLeft + 1
+                        bleReconnectsLeft--
+                        setBleStatus("BLE: зв'язок втрачено (код $status), перепідключення $attempt/$BLE_RECONNECT_ATTEMPTS...")
+                        mainHandler.postDelayed(bleReconnectTask, BLE_RECONNECT_DELAY_MS)
+                    } else {
+                        setBleStatus(
+                            "BLE: не вдалось підключитись (код $status). Видали $BLE_DEVICE_NAME " +
+                                "з налаштувань Bluetooth телефону, натисни RESET на платі і спробуй ще раз"
+                        )
+                    }
+                }
             }
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            val service = gatt.getService(NUS_SERVICE_UUID)
-            if (service == null) {
-                setBleStatus("BLE: сервіс не знайдено (не той пристрій?)")
-                return
-            }
-            bleRxChar = service.getCharacteristic(NUS_RX_UUID)
-            val txChar = service.getCharacteristic(NUS_TX_UUID)
-            if (txChar != null) {
-                gatt.setCharacteristicNotification(txChar, true)
-                val cccd = txChar.getDescriptor(CCCD_UUID)
-                if (cccd != null) {
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    gatt.writeDescriptor(cccd)
+            mainHandler.post {
+                if (gatt !== bleGatt) return@post
+                val service = gatt.getService(NUS_SERVICE_UUID)
+                if (service == null) {
+                    setBleStatus("BLE: сервіс не знайдено (код $status, не та прошивка?)")
+                    return@post
                 }
+                // Спершу вмикаємо сповіщення, і лише після відповіді дозволяємо команди:
+                // дві операції одночасно Android не виконує.
+                val txChar = service.getCharacteristic(NUS_TX_UUID)
+                val cccd = txChar?.getDescriptor(CCCD_UUID)
+                var waitForDescriptor = false
+                if (txChar != null && cccd != null) {
+                    gatt.setCharacteristicNotification(txChar, true)
+                    @Suppress("DEPRECATION")
+                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    waitForDescriptor = gatt.writeDescriptor(cccd)
+                }
+                if (!waitForDescriptor) onBleReady(gatt)
             }
-            setBleStatus("BLE: підключено (${gatt.device.name ?: gatt.device.address})")
         }
 
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            mainHandler.post { onBleReady(gatt) }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
+        ) {
+            mainHandler.post {
+                if (gatt !== bleGatt) return@post
+                bleWriteInFlight = false
+                pumpBle()
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             val bytes = characteristic.value ?: return
@@ -484,17 +684,55 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
     }
 
+    // ---- Черга BLE-записів ----
+
+    // Кнопки (I, W, F, G, U): кожна команда важлива, тому йдуть по черзі.
+    private fun queueBleCommand(s: String) {
+        if (bleRxChar == null) return
+        if (bleCommandQueue.size >= BLE_MAX_QUEUED_COMMANDS) bleCommandQueue.removeFirst()
+        bleCommandQueue.addLast(s)
+        pumpBle()
+    }
+
+    // Стіки: важливе лише найсвіжіше положення, тому не накопичуємо, а ставимо позначку.
+    private fun sendSticksBle() {
+        if (bleRxChar == null) return
+        if (lastStick0 == 0 && lastStick1 == 0) bleSticksLocked = false
+        bleSticksPending = true
+        pumpBle()
+    }
+
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
-    private fun writeBle(s: String) {
+    private fun pumpBle() {
         val gatt = bleGatt ?: return
         val char = bleRxChar ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (bleWriteInFlight && now - bleWriteStartedAt < BLE_WRITE_TIMEOUT_MS) return
+
+        val command = bleCommandQueue.firstOrNull()
+        val packet = when {
+            command != null -> command
+            // Обидва колеса завжди одним пакетом: не більше 18 байт, вміщується в
+            // стандартні 20. Так колесо 1 не може лишитись на старому куті.
+            bleSticksPending && bleSticksLocked -> cmdStick(0, 0) + cmdStick(1, 0)
+            bleSticksPending -> cmdStick(0, lastStick0) + cmdStick(1, lastStick1)
+            else -> return
+        }
+
         char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        char.value = s.toByteArray(Charsets.US_ASCII)
-        try {
+        char.value = packet.toByteArray(Charsets.US_ASCII)
+        val accepted = try {
             gatt.writeCharacteristic(char)
         } catch (_: Exception) {
+            false
         }
+        bleWriteInFlight = accepted
+        if (accepted) {
+            bleWriteStartedAt = now
+            if (command != null) bleCommandQueue.removeFirst() else bleSticksPending = false
+        }
+        // Якщо не прийнято - пакет лишається, наступна спроба не пізніше ніж за 100 мс (resendTask).
     }
 
     private fun setBleStatus(s: String) {

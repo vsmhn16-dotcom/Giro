@@ -53,26 +53,27 @@
                 android:orientation="horizontal"
                 android:gravity="center_vertical">
 
-                <Button
-                    android:id="@+id/btnBrakeLeft"
-                    android:layout_width="0dp"
-                    android:layout_height="160dp"
-                    android:layout_weight="1"
-                    android:padding="4dp"
-                    android:text="◀\nГальмо\nлівого" />
-
                 <com.example.gyroremote.JoystickView
                     android:id="@+id/joystickDrive"
                     android:layout_width="130dp"
                     android:layout_height="260dp"
-                    android:layout_marginStart="8dp"
-                    android:layout_marginEnd="8dp" />
+                    android:layout_marginEnd="12dp" />
+
+                <Button
+                    android:id="@+id/btnBrakeLeft"
+                    android:layout_width="0dp"
+                    android:layout_height="220dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="0dp"
+                    android:padding="4dp"
+                    android:text="◀\nГальмо\nлівого" />
 
                 <Button
                     android:id="@+id/btnBrakeRight"
                     android:layout_width="0dp"
-                    android:layout_height="160dp"
+                    android:layout_height="220dp"
                     android:layout_weight="1"
+                    android:layout_marginStart="8dp"
                     android:padding="4dp"
                     android:text="▶\nГальмо\nправого" />
             </LinearLayout>
@@ -236,6 +237,171 @@
             android:textSize="14sp"
             android:visibility="gone" />
 
+        <!-- Спойлер: гальмо, його налаштування і графіки -->
+        <TextView
+            android:id="@+id/headerBrake"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text"
+            android:textSize="15sp"
+            android:text="▸ Гальмо і графіки"
+            android:padding="8dp"
+            android:layout_marginTop="8dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <LinearLayout
+            android:id="@+id/containerBrake"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvLearn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Немає даних від плати" />
+
+            <com.example.gyroremote.BrakeGraphView
+                android:id="@+id/brakeGraph"
+                android:layout_width="match_parent"
+                android:layout_height="560dp"
+                android:layout_marginTop="8dp" />
+
+            <CheckBox
+                android:id="@+id/cbBrake"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Гальмувати, коли відпускаю стік (їдучи прямо)"
+                android:layout_marginTop="8dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Обмеження швидкості, км/год (0 = без обмеження, до 15)" />
+
+                <EditText
+                    android:id="@+id/etLimit"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="numberDecimal"
+                    android:text="5.0" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Зупинка з 5 км/год за, секунд (1 - 5)" />
+
+                <EditText
+                    android:id="@+id/etStop"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="numberDecimal"
+                    android:text="1.5" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Ривок уперед, мс (200 - 1500)" />
+
+                <EditText
+                    android:id="@+id/etPush"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="number"
+                    android:text="500" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Найбільший кут гальма, градусів (3 - 25)" />
+
+                <EditText
+                    android:id="@+id/etBrakeAngle"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="number"
+                    android:text="20" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Пауза після відпускання стіка, мс (0 - 2000)" />
+
+                <EditText
+                    android:id="@+id/etBrakeDelay"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="number"
+                    android:text="200" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnApplyBrake"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Застосувати" />
+
+            <Button
+                android:id="@+id/btnForget"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Забути вивчене, вчити з нуля" />
+        </LinearLayout>
+
         <!-- Спойлер: режим роботи -->
         <TextView
             android:id="@+id/headerMode"
@@ -342,14 +508,14 @@
                 android:text="Іншому колесу кут з протилежним знаком" />
         </LinearLayout>
 
-        <!-- Спойлер: колеса і гальмо -->
+        <!-- Спойлер: колеса і датчики -->
         <TextView
             android:id="@+id/headerWheels"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textColor="@color/text"
             android:textSize="15sp"
-            android:text="▸ Колеса і гальмо"
+            android:text="▸ Колеса і датчики"
             android:padding="8dp"
             android:layout_marginTop="8dp"
             android:background="?attr/selectableItemBackground"
@@ -364,198 +530,7 @@
             android:visibility="gone">
 
             <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:textColor="@color/text"
-                android:text="Гальмо: режим «1 гіроплата + стіки», лише на прямій"
-                android:layout_marginTop="12dp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="У скільки разів сильніше за газ, 0 - 3 (0 = вимкнено)" />
-
-                <EditText
-                    android:id="@+id/etBrake"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="numberDecimal"
-                    android:text="2.0" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Повне гальмо від швидкості, см/с (5 - 200)" />
-
-                <EditText
-                    android:id="@+id/etBrakeSpeed"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="number"
-                    android:text="30" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Затримка після відпускання стіків, мс (0 - 2000)" />
-
-                <EditText
-                    android:id="@+id/etBrakeDelay"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="number"
-                    android:text="200" />
-            </LinearLayout>
-
-            <CheckBox
-                android:id="@+id/cbHold"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:textColor="@color/text"
-                android:text="Стояти на місці: вмикається само, коли стіки відпущені і колесо майже зупинилось (лише стенд або опорні коліщата)"
-                android:layout_marginTop="12dp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Вмикати, коли колесо повільніше за, см/с (3 - 50)" />
-
-                <EditText
-                    android:id="@+id/etHoldSpeed"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="number"
-                    android:text="10" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Плавність: кут міняється не швидше, градусів за с (1 - 200)" />
-
-                <EditText
-                    android:id="@+id/etHoldSlew"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="number"
-                    android:text="10" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Гасити кут гіроплати не більше, градусів (0.5 - 30)" />
-
-                <EditText
-                    android:id="@+id/etHoldLimit"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="numberDecimal"
-                    android:text="3.0" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Нуль лівого колеса, градусів (-5 - 5)" />
-
-                <EditText
-                    android:id="@+id/etZero0"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="numberDecimal|numberSigned"
-                    android:text="0.0" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:textColor="@color/text"
-                    android:text="Нуль правого колеса, градусів (-5 - 5)" />
-
-                <EditText
-                    android:id="@+id/etZero1"
-                    android:layout_width="96dp"
-                    android:layout_height="wrap_content"
-                    android:textColor="@color/text"
-                    android:inputType="numberDecimal|numberSigned"
-                    android:text="0.0" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/tvHoldInfo"
+                android:id="@+id/tvHallInfo"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"

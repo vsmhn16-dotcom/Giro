@@ -30,6 +30,10 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.MotionEvent
 import android.view.View
 import android.widget.SeekBar
@@ -91,16 +95,17 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private fun cmdMode(m: Int) = "M:$m\n"
         private fun cmdMix(tenths: Int) = "D:$tenths\n"
         private fun cmdSource(second: Boolean) = "K:${if (second) 1 else 0}\n"
-        private fun cmdBrake(tenths: Int) = "B:$tenths\n"
-        private fun cmdBrakeSpeed(cms: Int) = "Y:$cms\n"
+        private fun cmdBrake(on: Boolean) = "B:${if (on) 1 else 0}\n"
+        private fun cmdLimit(tenths: Int) = "L:$tenths\n"
+        private fun cmdStop(tenths: Int) = "P:$tenths\n"
+        private fun cmdPush(ms: Int) = "T:$ms\n"
+        private fun cmdBrakeAngle(deg: Int) = "N:$deg\n"
         private fun cmdBrakeDelay(ms: Int) = "Z:$ms\n"
-        private fun cmdHold(on: Boolean) = "N:${if (on) 1 else 0}\n"
-        private fun cmdHoldSpeed(cms: Int) = "P:$cms\n"
+        private const val CMD_FORGET = "Y\n"
+        private const val LEARN_RUNS = 10
+        private const val ARROW_COLOR = 0xFFFF3B30.toInt()
         private fun cmdSideBrake(left: Int, right: Int) = "R:$left,$right\n"
         private fun cmdSideSmooth(percent: Int) = "E:$percent\n"
-        private fun cmdHoldSlew(v: Int) = "S:$v\n"
-        private fun cmdHoldLimit(tenths: Int) = "L:$tenths\n"
-        private fun cmdZero(wheel: Int, tenths: Int) = "T$wheel:$tenths\n"
         private fun cmdWheelLength(wheel: Int, mm: Int) = "O$wheel:$mm\n"
         private fun cmdWheelCounts(wheel: Int, n: Int) = "Q$wheel:$n\n"
         private fun cmdHallSwap(on: Boolean) = "X:${if (on) 1 else 0}\n"
@@ -164,9 +169,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     private var shownSmooth = -1
     private var shownBrake = listOf<Int>()
     private var shownWheels = listOf<Int>()
-    private var shownHold = listOf<Int>()
-    private var shownSlew = -1
-    private var jerksText = ""
+    private var shownPush = listOf<Int>()
+    private var curveHead: List<Int>? = null
     private var footWasOn = false
     private val hallText = arrayOf("--", "--")
     private val speedText = arrayOf("--", "--")
@@ -266,7 +270,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         listOf(
             binding.cbFoot, binding.rbMode0, binding.rbMode1, binding.rbMode2, binding.rbMode3,
             binding.rgMode, binding.cbSource1, binding.cbMirror, binding.cbHallSwap,
-            binding.cbHold
+            binding.cbBrake
         ).forEach { it.isSaveEnabled = false }
 
         // Команда йде лише від пальця. Потім плата надсилає свій стан, і екран показує його.
@@ -287,18 +291,14 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.cbHallSwap.setOnCheckedChangeListener { _, checked ->
             if (!syncingFromBoard) writeLine(cmdHallSwap(checked))
         }
-        binding.cbHold.setOnCheckedChangeListener { button, checked ->
-            if (!syncingFromBoard) {
-                if (checked) {
-                    // галочка з'явиться, коли плата підтвердить
-                    syncingFromBoard = true
-                    button.isChecked = false
-                    syncingFromBoard = false
-                    askHold()
-                } else {
-                    writeLine(cmdHold(false))
-                }
-            }
+        binding.cbBrake.setOnCheckedChangeListener { _, checked ->
+            if (!syncingFromBoard) writeLine(cmdBrake(checked))
+        }
+        binding.btnApplyBrake.setOnClickListener { applyBrake() }
+        binding.btnForget.setOnClickListener {
+            writeLine(CMD_FORGET)
+            binding.brakeGraph.clear()
+            Toast.makeText(this, "Графік скинуто", Toast.LENGTH_SHORT).show()
         }
         binding.btnApplyWheels.setOnClickListener { applyWheels() }
         binding.btnApplyMix.setOnClickListener {
@@ -341,12 +341,21 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 if (binding.containerMode.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             refreshModeHeader()
         }
+        binding.headerBrake.setOnClickListener {
+            toggleSpoiler(binding.containerBrake, binding.headerBrake, "Гальмо і графіки")
+        }
         binding.headerWheels.setOnClickListener {
-            toggleSpoiler(binding.containerWheels, binding.headerWheels, "Колеса і гальмо")
+            toggleSpoiler(binding.containerWheels, binding.headerWheels, "Колеса і датчики")
         }
         binding.headerBle.setOnClickListener {
             toggleSpoiler(binding.containerBle, binding.headerBle, "Налаштування Bluetooth")
         }
+
+        setHeader(binding.headerSticksButtons, false, "Кнопки керування стіками")
+        setHeader(binding.headerBrake, false, "Гальмо і графіки")
+        setHeader(binding.headerWheels, false, "Колеса і датчики")
+        setHeader(binding.headerBle, binding.containerBle.visibility == View.VISIBLE, "Налаштування Bluetooth")
+        refreshModeHeader()
 
         // рядок зі станом плати під статусом BLE
         tvBoardInfo = TextView(this)
@@ -513,18 +522,34 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         } else if (line.startsWith("O:")) {
             showWheels(line.substring(2))
         } else if (line.startsWith("P:")) {
-            // плавність утримання,смикань лівого,смикань правого за цю стоянку,плавність кнопок
+            // тривалість ривка,найбільший кут,плавність кнопок
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
-            if (v.size == 4) {
-                if (!sideSmoothTouched) binding.seekSideSmooth.progress = v[3]
-                jerksText = "Смикань за цю стоянку: ліве ${v[1]}, праве ${v[2]}"
-                if (v[0] != shownSlew) {
-                    shownSlew = v[0]
-                    binding.etHoldSlew.setText(v[0].toString())
+            if (v.size == 3) {
+                if (!sideSmoothTouched) binding.seekSideSmooth.progress = v[2]
+                val numbers = v.subList(0, 2)
+                if (numbers != shownPush) {
+                    shownPush = numbers
+                    binding.etPush.setText(v[0].toString())
+                    binding.etBrakeAngle.setText(v[1].toString())
                 }
             }
-        } else if (line.startsWith("N:")) {
-            showHold(line.substring(2))
+        } else if (line.startsWith("G:")) {
+            // швидкість, десяті км/год; нахил і підмішаний кут, десяті градуса; стан
+            val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
+            if (v.size == 4) {
+                binding.brakeGraph.addSample(SystemClock.elapsedRealtime(), v[0] / 10f, v[1] / 10f, v[2] / 10f, v[3])
+            }
+        } else if (line.startsWith("L0:")) {
+            val v = line.substring(3).split(",").map { it.toIntOrNull() ?: return }
+            if (v.size == 4) curveHead = v
+        } else if (line.startsWith("L1:")) {
+            val v = line.substring(3).split(",").map { it.toIntOrNull() ?: return }
+            val head = curveHead
+            if (v.size == 3 && head != null) {
+                binding.brakeGraph.setCurve((head + v).map { it / 10f })
+            }
+        } else if (line.startsWith("L2:")) {
+            showLearning(line.substring(3))
         } else if (line.startsWith("R0:")) {
             showGyro(0, line.substring(3))
         } else if (line.startsWith("R1:")) {
@@ -597,7 +622,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
 
     private fun refreshModeHeader() {
         val open = binding.containerMode.visibility == View.VISIBLE
-        binding.headerMode.text = (if (open) "▾ " else "▸ ") + modeTitle
+        setHeader(binding.headerMode, open, modeTitle)
     }
 
     private fun showNotice(code: String) {
@@ -606,8 +631,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             "2" -> "Не увімкнено: нахил понад 15°. Постав рівно і спробуй ще раз"
             "3" -> "Мотори вимкнено: нахил понад 35°, робот упав"
             "4" -> "Мотори вимкнено: немає сигналу потрібної гіроплати"
-            "5" -> "Гальмо скасовано: швидкість росла. Перевір, чи датчики Hall не навхрест"
-            "6" -> "Не вдалось утримати колесо. Дай газ кілька разів, щоб плата знову визначила напрямок датчиків Hall"
+            "5" -> "Гальмо скасовано: робот не відкинувся назад. Він на підставці, або його щось тримає?"
+            "6" -> "Гальмо скасовано: збій датчиків Hall, перевір дроти"
             else -> return
         }
         binding.tvNotice.visibility = View.VISIBLE
@@ -631,71 +656,77 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.tvHall1.text = "Праве: ${speedText[1]}\n${hallText[1]}"
     }
 
-    // сила гальма в десятих,швидкість повного гальма см/с,Hall навхрест,затримка мс,швидкість утримання см/с
+    // гальмо увімкнене,обмеження десяті км/год,Hall навхрест,пауза мс,час зупинки десяті секунди
     private fun showBrake(data: String) {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
         if (v.size != 5) return
         syncingFromBoard = true
+        binding.cbBrake.isChecked = v[0] == 1
         binding.cbHallSwap.isChecked = v[2] == 1
         syncingFromBoard = false
-        val numbers = listOf(v[0], v[1], v[3], v[4])
+        val numbers = listOf(v[1], v[3], v[4])
         if (numbers != shownBrake) {
             shownBrake = numbers
+            binding.etLimit.setText(String.format(Locale.US, "%.1f", v[1] / 10.0))
             binding.etBrakeDelay.setText(v[3].toString())
-            binding.etHoldSpeed.setText(v[4].toString())
-            binding.etBrake.setText(String.format(Locale.US, "%.1f", v[0] / 10.0))
-            binding.etBrakeSpeed.setText(v[1].toString())
+            binding.etStop.setText(String.format(Locale.US, "%.1f", v[4] / 10.0))
         }
     }
 
-    // біти стану: +1/+2 видно напрямок лівого/правого, +4/+8 працюють 3 датчики, +16/+32 обрив
-    private fun hallState(bits: Int, wheel: Int): String {
-        val direction = bits and (1 shl wheel) != 0
-        val three = bits and (4 shl wheel) != 0
-        val broken = bits and (16 shl wheel) != 0
-        return when {
-            broken -> "ОБРИВ або немає живлення датчиків"
-            three && direction -> "3 датчики, напрямок видно"
-            three -> "3 датчики, дай газ кілька разів, щоб визначити напрямок"
-            direction -> "2 датчики, напрямок видно"
-            else -> "напрямку не видно. Дай газ кілька разів або перевір дроти"
-        }
-    }
-
-    // стояти на місці,межа вирівнювання,нуль лівого,нуль правого,стан датчиків Hall
-    private fun showHold(data: String) {
+    // вивчено гальмувань,тривалість останнього мс,біти стану: +1/+2 напрямок лівого/правого
+    // відомий, +4/+8 датчики лівого/правого справні, +16 робот на підставці
+    private fun showLearning(data: String) {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
-        if (v.size != 5) return
-        syncingFromBoard = true
-        binding.cbHold.isChecked = v[0] != 0
-        syncingFromBoard = false
-        val holding = when (v[0]) {
-            0 -> "вимкнено"
-            1 -> "чекає зупинки"
-            2 -> "тримає ліве колесо"
-            3 -> "тримає праве колесо"
-            else -> "ТРИМАЄ обидва колеса"
+        if (v.size != 3) return
+        val known = v[2] and 3 == 3
+        val lines = mutableListOf<String>()
+        if (!known) {
+            lines += "Плата ще вивчає напрямок коліс. Поїздь прямо вперед-назад кілька разів, гальмо ввімкнеться само"
+        } else if (v[0] < LEARN_RUNS) {
+            lines += "Навчання: ${v[0]} з $LEARN_RUNS гальмувань. Розганяйся на різну швидкість і відпускай стік"
+        } else {
+            lines += "Вивчено гальмувань: ${v[0]}. Графік далі уточнюється сам"
         }
-        binding.tvHoldInfo.text = "Утримання: $holding\n$jerksText\nДатчики Hall\n" +
-            "Ліве (GPIO8, 6, 10): ${hallState(v[4], 0)}\nПраве (GPIO9, 7, 11): ${hallState(v[4], 1)}"
-        val numbers = v.subList(1, 4)
-        if (numbers != shownHold) {
-            shownHold = numbers
-            binding.etHoldLimit.setText(String.format(Locale.US, "%.1f", v[1] / 10.0))
-            binding.etZero0.setText(String.format(Locale.US, "%.1f", v[2] / 10.0))
-            binding.etZero1.setText(String.format(Locale.US, "%.1f", v[3] / 10.0))
+        if (v[1] > 0) lines += String.format(Locale.US, "Останнє гальмування: %.1f с", v[1] / 1000.0)
+        if (v[2] and 16 != 0) lines += "Робот на підставці: нахил не міняється, гальмо не працює"
+        binding.tvLearn.text = lines.joinToString("\n")
+
+        fun state(wheel: Int) = when {
+            v[2] and (4 shl wheel) == 0 -> "ОБРИВ або немає живлення датчиків"
+            v[2] and (1 shl wheel) != 0 -> "працюють, напрямок відомий"
+            else -> "працюють, напрямок ще вивчається"
         }
+        binding.tvHallInfo.text = "Датчики Hall\nЛіве (GPIO8, 6, 10): ${state(0)}\nПраве (GPIO9, 7, 11): ${state(1)}"
     }
 
-    // При справжньому балансі ця функція валить робота, тому перепитуємо.
-    private fun askHold() {
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Робот на опорі?")
-            .setMessage("Вмикай лише на стенді або з опорними коліщатами. При справжньому балансі на двох колесах робот перестане відчувати малий нахил і впаде.")
-            .setPositiveButton("Так, на опорі") { _, _ -> writeLine(cmdHold(true)) }
-            .setNegativeButton("Ні", null)
-            .show()
+    private fun applyBrake() {
+        val limit = tenths(binding.etLimit.text)
+        val stop = tenths(binding.etStop.text)
+        val push = binding.etPush.text.toString().toIntOrNull()
+        val angle = binding.etBrakeAngle.text.toString().toIntOrNull()
+        val delay = binding.etBrakeDelay.text.toString().toIntOrNull()
+        val error = when {
+            limit == null || limit !in 0..150 -> "Обмеження швидкості: від 0 до 15 км/год"
+            stop == null || stop !in 10..50 -> "Час зупинки: від 1 до 5 секунд"
+            push == null || push !in 200..1500 -> "Ривок: від 200 до 1500 мс"
+            angle == null || angle !in 3..25 -> "Кут гальма: від 3 до 25 градусів"
+            delay == null || delay !in 0..2000 -> "Пауза: від 0 до 2000 мс"
+            else -> null
+        }
+        if (error != null) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            return
+        }
+        writeLine(cmdLimit(limit!!))
+        writeLine(cmdStop(stop!!))
+        writeLine(cmdPush(push!!))
+        writeLine(cmdBrakeAngle(angle!!))
+        writeLine(cmdBrakeDelay(delay!!))
+        Toast.makeText(this, "Надіслано на плату", Toast.LENGTH_SHORT).show()
     }
+
+    private fun tenths(text: CharSequence): Int? =
+        text.toString().replace(',', '.').toDoubleOrNull()?.let { Math.round(it * 10).toInt() }
 
     // коло лівого в мм,коло правого,відліків лівого,відліків правого
     private fun showWheels(data: String) {
@@ -709,27 +740,10 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     }
 
     private fun applyWheels() {
-        fun tenths(text: CharSequence): Int? =
-            text.toString().replace(',', '.').toDoubleOrNull()?.let { Math.round(it * 10).toInt() }
-
-        val brake = tenths(binding.etBrake.text)
-        val brakeSpeed = binding.etBrakeSpeed.text.toString().toIntOrNull()
-        val brakeDelay = binding.etBrakeDelay.text.toString().toIntOrNull()
-        val holdSpeed = binding.etHoldSpeed.text.toString().toIntOrNull()
-        val holdSlew = binding.etHoldSlew.text.toString().toIntOrNull()
-        val holdLimit = tenths(binding.etHoldLimit.text)
-        val zero = listOf(tenths(binding.etZero0.text), tenths(binding.etZero1.text))
         val circ = listOf(tenths(binding.etCirc0.text), tenths(binding.etCirc1.text))
         val counts = listOf(binding.etCounts0, binding.etCounts1).map { it.text.toString().toIntOrNull() }
 
         val error = when {
-            brake == null || brake !in 0..30 -> "Сила гальма: від 0 до 3"
-            brakeSpeed == null || brakeSpeed !in 5..200 -> "Швидкість гальма: від 5 до 200 см/с"
-            brakeDelay == null || brakeDelay !in 0..2000 -> "Затримка гальма: від 0 до 2000 мс"
-            holdSpeed == null || holdSpeed !in 3..50 -> "Швидкість утримання: від 3 до 50 см/с"
-            holdSlew == null || holdSlew !in 1..200 -> "Плавність: від 1 до 200 градусів за секунду"
-            holdLimit == null || holdLimit !in 5..300 -> "Гасити кут: від 0.5 до 30 градусів"
-            zero.any { it == null || it !in -50..50 } -> "Нуль колеса: від -5 до 5 градусів"
             circ.any { it == null || it !in 100..2000 } -> "Довжина кола: від 10 до 200 см"
             counts.any { it == null || it !in 1..400 } -> "Відліків на оберт: від 1 до 400"
             else -> null
@@ -738,14 +752,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             Toast.makeText(this, error, Toast.LENGTH_LONG).show()
             return
         }
-        writeLine(cmdBrake(brake!!))
-        writeLine(cmdBrakeSpeed(brakeSpeed!!))
-        writeLine(cmdBrakeDelay(brakeDelay!!))
-        writeLine(cmdHoldSpeed(holdSpeed!!))
-        writeLine(cmdHoldSlew(holdSlew!!))
-        writeLine(cmdHoldLimit(holdLimit!!))
         for (i in 0..1) {
-            writeLine(cmdZero(i, zero[i]!!))
             writeLine(cmdWheelLength(i, circ[i]!!))
             writeLine(cmdWheelCounts(i, counts[i]!!))
         }
@@ -1194,8 +1201,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     private fun showSticks(one: Boolean, two: Boolean) {
         binding.containerDrive.visibility = if (one) View.VISIBLE else View.GONE
         binding.containerSticks.visibility = if (two) View.VISIBLE else View.GONE
-        binding.headerDrive.text = (if (one) "▾ " else "▸ ") + "Один стік на два колеса"
-        binding.headerSticks.text = (if (two) "▾ " else "▸ ") + "Два окремі стіки"
+        setHeader(binding.headerDrive, one, "Один стік на два колеса")
+        setHeader(binding.headerSticks, two, "Два окремі стіки")
         if (one || two) prefs.edit().putBoolean("twoSticks", two).apply()
 
         // сховані стіки не повинні залишити газ чи гальмо увімкненими
@@ -1213,6 +1220,14 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     private fun toggleSpoiler(container: View, header: TextView, title: String) {
         val show = container.visibility != View.VISIBLE
         container.visibility = if (show) View.VISIBLE else View.GONE
-        header.text = (if (show) "▾ " else "▸ ") + title
+        setHeader(header, show, title)
+    }
+
+    // Велика червона стрілка: вниз - відкрито, вправо - закрито
+    private fun setHeader(header: TextView, open: Boolean, title: String) {
+        val text = SpannableString((if (open) "▼  " else "►  ") + title)
+        text.setSpan(ForegroundColorSpan(ARROW_COLOR), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        text.setSpan(RelativeSizeSpan(1.7f), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        header.text = text
     }
 }

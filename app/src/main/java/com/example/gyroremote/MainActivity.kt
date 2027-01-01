@@ -219,8 +219,13 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     // захищає від втрати пакету і від "застиглого" значення при утриманні стіка
     private val resendTask = object : Runnable {
         override fun run() {
-            writeUsb(cmdStick(0, lastStick0))
-            writeUsb(cmdStick(1, lastStick1))
+            val auto = Board.line()                  // їде з екрана камери: замість стіків
+            if (auto != null) {
+                writeUsb(auto)
+            } else {
+                writeUsb(cmdStick(0, lastStick0))
+                writeUsb(cmdStick(1, lastStick1))
+            }
             sendSticksBle()
             if (brakeLeft != 0 || brakeRight != 0 || brakeRepeats > 0) {
                 if (brakeRepeats > 0) brakeRepeats--
@@ -329,11 +334,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.btnConnect.setOnClickListener { connect() }
         binding.btnPermissions.setOnClickListener { startActivity(Intent(this, PermissionsActivity::class.java)) }
         binding.btnRoom.setOnClickListener {
-            if (footWasOn) {
-                Toast.makeText(this, "Спершу зніми галочку «Нога є»: з того екрана мотори не вимкнути", Toast.LENGTH_LONG).show()
-            } else {
-                startActivity(Intent(this, RoomActivity::class.java))
-            }
+            startActivity(Intent(this, RoomActivity::class.java))
         }
 
         // спойлери
@@ -387,6 +388,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
         binding.btnBleDisconnect.setOnClickListener { disconnectBle() }
 
+        Board.send = { writeLine(it) }
         mainHandler.post(resendTask)
     }
 
@@ -403,6 +405,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        Board.send = null
+        Board.release()
         mainHandler.removeCallbacks(resendTask)
         mainHandler.removeCallbacks(boardSilentTask)
         mainHandler.removeCallbacks(hideNoticeTask)
@@ -543,10 +547,15 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                     binding.etCalm.setText(v[3].toString())
                 }
             }
+        } else if (line.startsWith("K:")) {
+            // стан автопілота,кут рівноваги,тяга нахилу
+            line.substring(2).split(",").firstOrNull()?.toIntOrNull()?.let { Board.heardAuto(it) }
         } else if (line.startsWith("G:")) {
             // швидкість, десяті км/год; нахил і підмішаний кут, десяті градуса; стан
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
             if (v.size == 4) {
+                Board.speedKmh = v[0] / 10f
+                Board.leanDeg = v[1] / 10f
                 binding.brakeGraph.addSample(SystemClock.elapsedRealtime(), v[0] / 10f, v[1] / 10f, v[2] / 10f, v[3])
             }
         } else if (line.startsWith("L0:")) {
@@ -595,6 +604,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     }
 
     private fun boardDataReceived() {
+        Board.heard()
         mainHandler.removeCallbacks(boardSilentTask)
         mainHandler.postDelayed(boardSilentTask, BOARD_SILENT_MS)
     }
@@ -613,6 +623,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.cbMirror.isChecked = v[4] == 1
         syncingFromBoard = false
 
+        Board.mode = v[0]
+        Board.motors = v[1] == 1
         modeTitle = "Режим: ${MODE_NAMES[v[0]]}"
         refreshModeHeader()
         // числа міняємо лише коли вони змінились у платі, щоб не заважати друкувати
@@ -645,6 +657,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             "6" -> "Гальмо скасовано: збій датчиків Hall, перевір дроти"
             else -> return
         }
+        Board.notice = binding.tvNotice.text.toString()
         binding.tvNotice.visibility = View.VISIBLE
         mainHandler.removeCallbacks(hideNoticeTask)
         // відмови зникають самі, а причина зупинки лишається до наступного увімкнення
@@ -689,6 +702,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
         if (v.size != 4) return
         val known = v[2] and 3 == 3
+        Board.wheelsKnown = known
         val lines = mutableListOf<String>()
         if (!known) {
             lines += "Плата ще вивчає напрямок коліс. Поїздь прямо вперед-назад кілька разів, гальмо ввімкнеться само"
@@ -1118,6 +1132,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 brakes = true
                 cmdSideBrake(brakeLeft, brakeRight)
             }
+            bleSticksPending && Board.line() != null -> Board.line() ?: return
             bleSticksPending && bleSticksLocked -> cmdStick(0, 0) + cmdStick(1, 0)
             bleSticksPending -> cmdStick(0, lastStick0) + cmdStick(1, lastStick1)
             else -> return

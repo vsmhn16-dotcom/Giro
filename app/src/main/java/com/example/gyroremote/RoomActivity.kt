@@ -4,16 +4,24 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.hardware.display.DisplayManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -45,9 +53,12 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 
 /**
- * Етап 1: телефон у руках, робот стоїть. Застосунок рахує місце телефона в кімнаті,
- * впізнає мітки ArUco, запам'ятовує точки й показує дорогу до них.
- * Моторів цей екран не торкається: жодної команди на плату звідси не йде.
+ * Телефон рахує своє місце в кімнаті, впізнає мітки ArUco, запам'ятовує точки, показує
+ * дорогу до них і везе туди робота.
+ *
+ * Мотори вмикає лише палець, галочкою "Нога є". Поки робот їде сам, будь-який дотик до
+ * екрана або кнопка гучності - стоп. Закрили екран, згасла камера чи зник зв'язок -
+ * команди перестають іти, і плата зупиняє робота сама.
  */
 class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
@@ -62,10 +73,24 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private lateinit var status: TextView
     private lateinit var guide: TextView
     private var mapBig = false
+    private lateinit var foot: CheckBox
+    private var syncingFoot = false
 
     private val tracker = RoomTracker()
     private lateinit var store: MapStore
     private var target: MapPoint? = null
+
+    private val pilot = Pilot()
+    private var holding = false                 // автопілот уже вмикали: між поїздками тримаємо робота на місці
+    private val beeper by lazy { ToneGenerator(AudioManager.STREAM_MUSIC, 90) }
+    private var beeped = 0
+    private val ticker = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            drive()
+            ticker.postDelayed(this, 100)
+        }
+    }
     private val seen = HashMap<Int, MarkerSight>()
     private var notice = ""
     private var noticeUntil = 0L
@@ -107,6 +132,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         store = MapStore(this)
         store.load(tracker)
+        store.loadPilot(pilot)
         markerSide = store.markerMm / 1000.0
         tracker.startSession()
         openCvReady = OpenCVLoader.initLocal()
@@ -145,6 +171,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bottom.addView(guide, LinearLayout.LayoutParams(match, wrap))
+        bottom.addView(driveRow(), LinearLayout.LayoutParams(match, wrap))
         val row = LinearLayout(this)
         fun button(title: String, action: () -> Unit) = row.addView(
             MaterialButton(this).apply {
@@ -167,6 +194,35 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         status.text = "Запускаю камеру..."
     }
 
+    private fun driveRow(): View {
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xB0000000.toInt())
+        }
+        foot = CheckBox(this).apply {
+            text = "Нога є"
+            textSize = 16f
+            setTextColor(0xFFFFFFFF.toInt())
+            isSaveEnabled = false
+            setOnCheckedChangeListener { _, on -> if (!syncingFoot) askMotors(on) }
+        }
+        row.addView(foot, LinearLayout.LayoutParams(0, dp(60), 1f).apply { marginStart = dp(8) })
+        fun big(title: String, color: Int, weight: Float, action: () -> Unit) = row.addView(
+            MaterialButton(this).apply {
+                text = title
+                textSize = 17f
+                isAllCaps = false
+                backgroundTintList = ColorStateList.valueOf(color)
+                setTextColor(0xFFFFFFFF.toInt())
+                setOnClickListener { action() }
+            },
+            LinearLayout.LayoutParams(0, dp(60), weight).apply { setMargins(dp(4), 0, dp(4), 0) }
+        )
+        big("Їхати", 0xFF2E7D32.toInt(), 1f) { askDrive() }
+        big("СТОП", 0xFFD32F2F.toInt(), 1.2f) { stopDriving("Зупинено") }
+        return row
+    }
+
     private fun label(size: Float) = TextView(this).apply {
         textSize = size
         setTextColor(0xFFFFFFFF.toInt())
@@ -179,6 +235,156 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val size = if (mapBig) side * 9 / 10 else dp(130)
         map.layoutParams = FrameLayout.LayoutParams(size, size, if (mapBig) Gravity.CENTER else Gravity.END or Gravity.TOP)
             .apply { if (!mapBig) setMargins(0, dp(96), dp(8), 0) }
+    }
+
+    // ==================== Їзда ====================
+
+    private fun askMotors(on: Boolean) {
+        val send = Board.send
+        if (send == null || !Board.online) {
+            toast("Плата не підключена. Повернись на головний екран і підключи її")
+        } else {
+            if (!on) {
+                pilot.stop("")
+                holding = false
+                Board.release()
+            }
+            Board.notice = ""
+            send("F:${if (on) 1 else 0}\n")
+        }
+        showMotors()                             // галочка показує стан плати, а не бажання
+    }
+
+    private fun showMotors() {
+        val on = Board.online && Board.motors
+        if (foot.isChecked == on) return
+        syncingFoot = true
+        foot.isChecked = on
+        syncingFoot = false
+    }
+
+    private fun stopDriving(why: String) {
+        if (pilot.active) {
+            pilot.stop(why)
+            say(why)
+        }
+        drive()                                  // нульова команда йде відразу, не чекаючи черги
+    }
+
+    /** Чому зараз їхати не можна; null - можна. */
+    private fun whyNotDrive(): String? = when {
+        !Board.online -> "Плата не підключена. Повернись на головний екран і підключи її"
+        Board.mode != Board.MODE_STICKS -> "На головному екрані вибери режим «1 гіроплата + стіки»"
+        !Board.motors -> "Постав робота рівно і увімкни галочку «Нога є»"
+        !Board.wheelsKnown -> "Плата ще не знає напрямку коліс. Поїздь стіком прямо вперед-назад кілька разів"
+        else -> null
+    }
+
+    private fun askDrive() {
+        whyNotDrive()?.let {
+            toast(it)
+            return
+        }
+        if (!ready()) return
+        if (!pilot.learned) {
+            AlertDialog.Builder(this).setTitle("Спершу вивчу рух")
+                .setMessage("Робот трохи повернеться на місці, потім проїде до пів метра вперед або назад. Так телефон дізнається, де в робота перед.\n\nЗвільни метр навколо і стій поруч. Зупинити: торкнись екрана будь-де.")
+                .setPositiveButton("Почати") { _, _ -> start { pilot.learn(it) } }
+                .setNegativeButton("Не зараз", null).show()
+            return
+        }
+        val names = listOf("1 метр прямо") + tracker.points.map {
+            String.format(Locale.US, "%s  (%.1f м)", it.name, tracker.position.floorDistance(it.pos))
+        }
+        choose("Куди їхати?", names) { i ->
+            val p = tracker.points.getOrNull(i - 1)
+            target = p
+            val goal = p?.pos ?: (tracker.position + Vec(Math.sin(tracker.heading), 0.0, Math.cos(tracker.heading)))
+            start { pilot.driveTo(goal, it) }
+        }
+    }
+
+    private fun start(action: (Long) -> Unit) {
+        whyNotDrive()?.let {
+            toast(it)
+            return
+        }
+        holding = true
+        beeped = 0
+        Board.notice = ""
+        action(SystemClock.elapsedRealtime())
+    }
+
+    /** 10 разів на секунду: що робити роботу просто зараз. */
+    private fun drive() {
+        showMotors()
+        val now = SystemClock.elapsedRealtime()
+        if (!running || !Board.online || !Board.motors) {
+            if (pilot.active) {
+                pilot.stop(if (!Board.online) "Стоп: зник зв'язок із платою" else Board.notice.ifEmpty { "Стоп: мотори вимкнено" })
+                say(pilot.message)
+            }
+            if (!Board.motors) holding = false
+            Board.release()
+            return
+        }
+        if (!holding) return
+        val was = pilot.mode
+        if (was != Pilot.Mode.IDLE && was != Pilot.Mode.COUNTDOWN) {
+            val problem = if (!Board.autoAnswers) "Плата не відповідає автопілоту. Чи прошита нова прошивка?" else Board.autoProblem()
+            if (problem != null) {
+                pilot.stop("Стоп. $problem")
+                say(pilot.message)
+            }
+        }
+        val order = pilot.step(now)
+        Board.drive(order)
+        if (pilot.mode == Pilot.Mode.COUNTDOWN) {
+            val left = pilot.secondsToStart(now)
+            if (left != beeped) {
+                beeped = left
+                beep(ToneGenerator.TONE_PROP_BEEP)
+            }
+        } else if (was == Pilot.Mode.COUNTDOWN) {
+            beep(ToneGenerator.TONE_PROP_BEEP2)
+        }
+        if (was != Pilot.Mode.IDLE && !pilot.active) {          // щойно закінчили
+            say(pilot.message)
+            beep(if (pilot.arrived) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK)
+            store.savePilot(pilot)
+        }
+    }
+
+    private fun beep(tone: Int) {
+        try {
+            beeper.startTone(tone, 200)
+        } catch (_: RuntimeException) {
+            // без звуку їхати можна
+        }
+    }
+
+    private fun driveText(now: Long): String? = when (pilot.mode) {
+        Pilot.Mode.IDLE -> null
+        Pilot.Mode.COUNTDOWN -> "Рушаю через ${pilot.secondsToStart(now)}. Дотик до екрана - стоп"
+        Pilot.Mode.DRIVE -> String.format(Locale.US, "Їду, %.1f км/год. Дотик до екрана - стоп", abs(Board.speedKmh))
+        else -> "Вивчаю рух. Дотик до екрана - стоп"
+    }
+
+    /** Поки робот їде сам, дотик будь-куди - це стоп, і більше нічого. */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && pilot.active) {
+            stopDriving("Зупинено дотиком")
+            return true
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (pilot.active && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            stopDriving("Зупинено кнопкою")
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     // ==================== Запуск і зупинка камери ====================
@@ -198,10 +404,16 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         displayChanged = true
         tracker.forgetSights()
         surface.onResume()
+        ticker.removeCallbacks(tick)
+        ticker.post(tick)
     }
 
     override fun onPause() {
         super.onPause()
+        pilot.stop("")
+        holding = false
+        Board.release()
+        ticker.removeCallbacks(tick)
         if (running) {
             // спершу зупиняємо малювання: воно звертається до сесії
             surface.onPause()
@@ -213,6 +425,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     override fun onDestroy() {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         worker.shutdown()
+        beeper.release()
         session?.close()
         session = null
         super.onDestroy()
@@ -403,14 +616,16 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun onShot(shot: Shot) {
         tracker.onCamera(shot.world, shot.direction)
         val now = SystemClock.elapsedRealtime()
+        if (tracker.located) pilot.onPose(tracker.position, tracker.heading, now)
         val visible = seen.values.filter { now - it.ms < SHOW_MARKER_MS }
         overlay.show(tracker, target, visible, shot.matrix)
         map.show(tracker, target)
 
         val lines = mutableListOf<String>()
         if (!openCvReady) lines += "Пошук міток не запустився"
+        driveText(now)?.let { lines += it }
         lines += when {
-            now < noticeUntil -> notice
+            now < noticeUntil && notice.isNotEmpty() -> notice
             !tracker.located && visible.isNotEmpty() -> "Бачу мітку. Підійди ближче, до 2 м"
             !tracker.located -> "Покажи камері будь-яку мітку з карти"
             visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема"
@@ -521,7 +736,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun showMenu() {
         choose(
             "Меню",
-            listOf("Мітки (${tracker.markers.size})", "Точки (${tracker.points.size})", "Розмір мітки: ${store.markerMm} мм", "Дозволи", "Нова карта (стерти все)")
+            listOf("Мітки (${tracker.markers.size})", "Точки (${tracker.points.size})", "Розмір мітки: ${store.markerMm} мм", "Дозволи", "Нова карта (стерти все)",
+                String.format(Locale.US, "Швидкість: %.1f км/год", pilot.maxSpeed * 0.036), "Вивчити рух заново")
         ) { i ->
             when (i) {
                 0 -> showMarkers()
@@ -537,6 +753,19 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                         store.save(tracker)
                         if (tracker.markers.isNotEmpty()) toast("Записані мітки міряні старим розміром. Краще зроби нову карту")
                     }
+                }
+                5 -> {
+                    val speeds = listOf(14.0, 20.0, 28.0, 40.0, 55.0)
+                    choose("Найбільша швидкість", speeds.map { String.format(Locale.US, "%.1f км/год", it * 0.036) }) { k ->
+                        pilot.maxSpeed = speeds[k]
+                        store.savePilot(pilot)
+                    }
+                }
+                6 -> {
+                    pilot.forwardSign = 0
+                    pilot.leftSign = 0
+                    store.savePilot(pilot)
+                    toast("Натисни «Їхати», і робот вивчить рух заново")
                 }
                 3 -> startActivity(Intent(this, PermissionsActivity::class.java))
                 4 -> AlertDialog.Builder(this).setTitle("Стерти карту?")

@@ -10,6 +10,19 @@ class MapStore(context: Context) {
     private val file = File(context.filesDir, "room.json")
     var markerMm = 150
 
+    // Напрямки й швидкість - про робота, а не про кімнату, тому живуть окремо від карти
+    private val prefs = context.getSharedPreferences("pilot", Context.MODE_PRIVATE)
+
+    fun loadPilot(p: Pilot) {
+        p.forwardSign = prefs.getInt("forward", 0)
+        p.leftSign = prefs.getInt("left", 0)
+        p.maxSpeed = prefs.getFloat("speed", 28f).toDouble()
+    }
+
+    fun savePilot(p: Pilot) {
+        prefs.edit().putInt("forward", p.forwardSign).putInt("left", p.leftSign).putFloat("speed", p.maxSpeed.toFloat()).apply()
+    }
+
     fun load(t: RoomTracker) {
         if (!file.exists()) return
         try {

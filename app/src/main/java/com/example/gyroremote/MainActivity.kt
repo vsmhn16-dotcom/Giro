@@ -562,7 +562,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             "3" -> "Мотори вимкнено: нахил понад 30°, робот упав"
             "4" -> "Мотори вимкнено: немає сигналу потрібної гіроплати"
             "5" -> "Гальмо скасовано: швидкість росла. Перевір, чи датчики Hall не навхрест"
-            "6" -> "Мотори вимкнено: колеса не вдалось зупинити. Підбери нуль коліс або підключи другий Hall"
+            "6" -> "Мотори вимкнено: колеса не вдалось зупинити. Підбери нуль коліс або перевір датчики Hall"
             else -> return
         }
         binding.tvNotice.visibility = View.VISIBLE
@@ -602,19 +602,29 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
     }
 
-    // стояти на місці,межа вирівнювання,нуль лівого,нуль правого,чи видно напрямок (1 ліве, 2 праве)
+    // біти стану: +1/+2 видно напрямок лівого/правого, +4/+8 працюють 3 датчики, +16/+32 обрив
+    private fun hallState(bits: Int, wheel: Int): String {
+        val direction = bits and (1 shl wheel) != 0
+        val three = bits and (4 shl wheel) != 0
+        val broken = bits and (16 shl wheel) != 0
+        return when {
+            broken -> "ОБРИВ або немає живлення датчиків"
+            three && direction -> "3 датчики, напрямок видно"
+            three -> "3 датчики, дай газ кілька разів, щоб визначити напрямок"
+            direction -> "2 датчики, напрямок видно"
+            else -> "напрямку не видно. Дай газ кілька разів або перевір дроти"
+        }
+    }
+
+    // стояти на місці,межа вирівнювання,нуль лівого,нуль правого,стан датчиків Hall
     private fun showHold(data: String) {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
         if (v.size != 5) return
         syncingFromBoard = true
         binding.cbHold.isChecked = v[0] == 1
         syncingFromBoard = false
-        binding.tvHoldInfo.text = "Напрямок руху: " + when (v[4]) {
-            3 -> "видно на обох колесах, місце тримається автоматично"
-            1 -> "видно лише на лівому. Перевір другий Hall правого (GPIO7)"
-            2 -> "видно лише на правому. Перевір другий Hall лівого (GPIO6)"
-            else -> "не видно. Підключи другі датчики Hall (GPIO6, GPIO7) і дай газ, або підбери нуль вручну"
-        }
+        binding.tvHoldInfo.text = "Датчики Hall\n" +
+            "Ліве (GPIO8, 6, 10): ${hallState(v[4], 0)}\nПраве (GPIO9, 7, 11): ${hallState(v[4], 1)}"
         val numbers = v.subList(1, 4)
         if (numbers != shownHold) {
             shownHold = numbers

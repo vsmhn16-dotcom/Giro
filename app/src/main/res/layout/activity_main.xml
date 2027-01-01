@@ -405,7 +405,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Напрямок руху: немає даних"
+                android:text="Датчики Hall: немає даних"
                 android:layout_marginTop="8dp" />
 
 
@@ -413,7 +413,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Ліве колесо: GPIO1, 2, 8"
+                android:text="Ліве колесо: GPIO1, 2, Hall 8, 6, 10"
                 android:layout_marginTop="12dp" />
 
             <LinearLayout
@@ -464,7 +464,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Праве колесо: GPIO4, 5, 9"
+                android:text="Праве колесо: GPIO4, 5, Hall 9, 7, 11"
                 android:layout_marginTop="12dp" />
 
             <LinearLayout
@@ -523,7 +523,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Датчики Hall навхрест: лівому GPIO9, правому GPIO8 (після зміни перезапусти плату)" />
+                android:text="Датчики Hall навхрест: лівому GPIO9, 7, 11, правому GPIO8, 6, 10" />
         </LinearLayout>
 
         <!-- Спойлер: кнопки, що раніше стояли під стіками -->

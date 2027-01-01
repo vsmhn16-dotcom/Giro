@@ -675,11 +675,11 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
     }
 
-    // вивчено гальмувань,тривалість останнього мс,біти стану: +1/+2 напрямок лівого/правого
+    // вивчено гальмувань,тривалість останнього мс,біти стану,чому не було гальма. Біти: +1/+2 напрямок лівого/правого
     // відомий, +4/+8 датчики лівого/правого справні, +16 робот на підставці
     private fun showLearning(data: String) {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
-        if (v.size != 3) return
+        if (v.size != 4) return
         val known = v[2] and 3 == 3
         val lines = mutableListOf<String>()
         if (!known) {
@@ -690,6 +690,16 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             lines += "Вивчено гальмувань: ${v[0]}. Графік далі уточнюється сам"
         }
         if (v[1] > 0) lines += String.format(Locale.US, "Останнє гальмування: %.1f с", v[1] / 1000.0)
+        val why = when (v[3]) {
+            1 -> "воно вимкнене галочкою"
+            2 -> "плата ще не знає напрямку коліс"
+            3 -> "збій датчиків Hall, перевір дроти"
+            4 -> "нахил не мінявся, ніби робот на підставці"
+            5 -> "швидкість була менша за 1 км/год"
+            6 -> "це був поворот"
+            else -> null
+        }
+        if (why != null) lines += "Після останнього відпускання стіків гальма не було: $why"
         if (v[2] and 16 != 0) lines += "Робот на підставці: нахил не міняється, гальмо не працює"
         binding.tvLearn.text = lines.joinToString("\n")
 

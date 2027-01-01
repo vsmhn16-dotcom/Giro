@@ -101,6 +101,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private fun cmdPush(ms: Int) = "T:$ms\n"
         private fun cmdBrakeAngle(deg: Int) = "N:$deg\n"
         private fun cmdBrakeDelay(ms: Int) = "Z:$ms\n"
+        private fun cmdCalm(percent: Int) = "S:$percent\n"
         private const val CMD_FORGET = "Y\n"
         private const val LEARN_RUNS = 10
         private const val ARROW_COLOR = 0xFFFF3B30.toInt()
@@ -522,15 +523,16 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         } else if (line.startsWith("O:")) {
             showWheels(line.substring(2))
         } else if (line.startsWith("P:")) {
-            // тривалість ривка,найбільший кут,плавність кнопок
+            // тривалість ривка,найбільший кут,плавність кнопок,згладжування коливань
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
-            if (v.size == 3) {
+            if (v.size == 4) {
                 if (!sideSmoothTouched) binding.seekSideSmooth.progress = v[2]
-                val numbers = v.subList(0, 2)
+                val numbers = listOf(v[0], v[1], v[3])
                 if (numbers != shownPush) {
                     shownPush = numbers
                     binding.etPush.setText(v[0].toString())
                     binding.etBrakeAngle.setText(v[1].toString())
+                    binding.etCalm.setText(v[3].toString())
                 }
             }
         } else if (line.startsWith("G:")) {
@@ -705,7 +707,9 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         val push = binding.etPush.text.toString().toIntOrNull()
         val angle = binding.etBrakeAngle.text.toString().toIntOrNull()
         val delay = binding.etBrakeDelay.text.toString().toIntOrNull()
+        val calm = binding.etCalm.text.toString().toIntOrNull()
         val error = when {
+            calm == null || calm !in 0..100 -> "Згладжування: від 0 до 100 %"
             limit == null || limit !in 0..150 -> "Обмеження швидкості: від 0 до 15 км/год"
             stop == null || stop !in 10..50 -> "Час зупинки: від 1 до 5 секунд"
             push == null || push !in 200..1500 -> "Ривок: від 200 до 1500 мс"
@@ -721,6 +725,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         writeLine(cmdStop(stop!!))
         writeLine(cmdPush(push!!))
         writeLine(cmdBrakeAngle(angle!!))
+        writeLine(cmdCalm(calm!!))
         writeLine(cmdBrakeDelay(delay!!))
         Toast.makeText(this, "Надіслано на плату", Toast.LENGTH_SHORT).show()
     }

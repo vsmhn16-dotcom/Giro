@@ -33,7 +33,7 @@ GitHub Actions автоматично збирає APK при кожному pus
 - `RoomActivity.kt`, `RoomViews.kt`, `CameraPicture.kt` — екран, `MapStore.kt` — файл карти
 - `PermissionsActivity.kt` — дозволи
 
-Застосунок збирається лише для 64-бітних телефонів (arm64-v8a).
+Застосунок збирається лише для 64-бітних телефонів (arm64-v8a). Ключ підпису зберігається в кеші GitHub Actions.
 
 ## Протокол телефон → ESP32 (рядки, `\n` в кінці)
 

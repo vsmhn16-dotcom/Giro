@@ -54,8 +54,11 @@ class JoystickView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.action) {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                // Стік лежить у списку, що прокручується. Без цього список забирає
+                // вертикальний рух пальця собі, і стік одразу повертається в центр.
+                parent?.requestDisallowInterceptTouchEvent(true)
                 active = true
                 val h = height.toFloat()
                 val knobRadius = width.toFloat() * 0.42f

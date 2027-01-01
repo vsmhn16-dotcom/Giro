@@ -91,6 +91,10 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private fun cmdSource(second: Boolean) = "K:${if (second) 1 else 0}\n"
         private fun cmdBrake(tenths: Int) = "B:$tenths\n"
         private fun cmdBrakeSpeed(cms: Int) = "Y:$cms\n"
+        private fun cmdBrakeDelay(ms: Int) = "Z:$ms\n"
+        private fun cmdHold(on: Boolean) = "N:${if (on) 1 else 0}\n"
+        private fun cmdHoldLimit(tenths: Int) = "L:$tenths\n"
+        private fun cmdZero(wheel: Int, tenths: Int) = "T$wheel:$tenths\n"
         private fun cmdWheelLength(wheel: Int, mm: Int) = "O$wheel:$mm\n"
         private fun cmdWheelCounts(wheel: Int, n: Int) = "Q$wheel:$n\n"
         private fun cmdHallSwap(on: Boolean) = "X:${if (on) 1 else 0}\n"
@@ -146,6 +150,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
     private var shownSmooth = -1
     private var shownBrake = listOf<Int>()
     private var shownWheels = listOf<Int>()
+    private var shownHold = listOf<Int>()
     private var footWasOn = false
     private val hallText = arrayOf("--", "--")
     private val speedText = arrayOf("--", "--")
@@ -231,7 +236,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         // Android не повинен сам відновлювати ці елементи: їхній стан знає тільки плата
         listOf(
             binding.cbFoot, binding.rbMode0, binding.rbMode1, binding.rbMode2, binding.rbMode3,
-            binding.rgMode, binding.cbSource1, binding.cbMirror, binding.cbHallSwap
+            binding.rgMode, binding.cbSource1, binding.cbMirror, binding.cbHallSwap,
+            binding.cbHold
         ).forEach { it.isSaveEnabled = false }
 
         // Команда йде лише від пальця. Потім плата надсилає свій стан, і екран показує його.
@@ -251,6 +257,19 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
         binding.cbHallSwap.setOnCheckedChangeListener { _, checked ->
             if (!syncingFromBoard) writeLine(cmdHallSwap(checked))
+        }
+        binding.cbHold.setOnCheckedChangeListener { button, checked ->
+            if (!syncingFromBoard) {
+                if (checked) {
+                    // галочка з'явиться, коли плата підтвердить
+                    syncingFromBoard = true
+                    button.isChecked = false
+                    syncingFromBoard = false
+                    askHold()
+                } else {
+                    writeLine(cmdHold(false))
+                }
+            }
         }
         binding.btnApplyWheels.setOnClickListener { applyWheels() }
         binding.btnApplyMix.setOnClickListener {
@@ -459,6 +478,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             showBrake(line.substring(2))
         } else if (line.startsWith("O:")) {
             showWheels(line.substring(2))
+        } else if (line.startsWith("N:")) {
+            showHold(line.substring(2))
         } else if (line.startsWith("R0:")) {
             showGyro(0, line.substring(3))
         } else if (line.startsWith("R1:")) {
@@ -541,6 +562,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             "3" -> "Мотори вимкнено: нахил понад 30°, робот упав"
             "4" -> "Мотори вимкнено: немає сигналу потрібної гіроплати"
             "5" -> "Гальмо скасовано: швидкість росла. Перевір, чи датчики Hall не навхрест"
+            "6" -> "Мотори вимкнено: колеса не вдалось зупинити. Підбери нуль коліс або підключи другий Hall"
             else -> return
         }
         binding.tvNotice.visibility = View.VISIBLE
@@ -564,18 +586,52 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.tvHall1.text = "Праве: ${speedText[1]}\n${hallText[1]}"
     }
 
-    // сила гальма в десятих,швидкість повного гальма см/с,Hall навхрест
+    // сила гальма в десятих,швидкість повного гальма см/с,Hall навхрест,затримка мс
     private fun showBrake(data: String) {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
-        if (v.size != 3) return
+        if (v.size != 4) return
         syncingFromBoard = true
         binding.cbHallSwap.isChecked = v[2] == 1
         syncingFromBoard = false
-        if (v.take(2) != shownBrake) {
-            shownBrake = v.take(2)
+        val numbers = listOf(v[0], v[1], v[3])
+        if (numbers != shownBrake) {
+            shownBrake = numbers
+            binding.etBrakeDelay.setText(v[3].toString())
             binding.etBrake.setText(String.format(Locale.US, "%.1f", v[0] / 10.0))
             binding.etBrakeSpeed.setText(v[1].toString())
         }
+    }
+
+    // стояти на місці,межа вирівнювання,нуль лівого,нуль правого,чи видно напрямок (1 ліве, 2 праве)
+    private fun showHold(data: String) {
+        val v = data.split(",").map { it.toIntOrNull() ?: return }
+        if (v.size != 5) return
+        syncingFromBoard = true
+        binding.cbHold.isChecked = v[0] == 1
+        syncingFromBoard = false
+        binding.tvHoldInfo.text = "Напрямок руху: " + when (v[4]) {
+            3 -> "видно на обох колесах, місце тримається автоматично"
+            1 -> "видно лише на лівому. Перевір другий Hall правого (GPIO7)"
+            2 -> "видно лише на правому. Перевір другий Hall лівого (GPIO6)"
+            else -> "не видно. Підключи другі датчики Hall (GPIO6, GPIO7) і дай газ, або підбери нуль вручну"
+        }
+        val numbers = v.subList(1, 4)
+        if (numbers != shownHold) {
+            shownHold = numbers
+            binding.etHoldLimit.setText(String.format(Locale.US, "%.1f", v[1] / 10.0))
+            binding.etZero0.setText(String.format(Locale.US, "%.1f", v[2] / 10.0))
+            binding.etZero1.setText(String.format(Locale.US, "%.1f", v[3] / 10.0))
+        }
+    }
+
+    // При справжньому балансі ця функція валить робота, тому перепитуємо.
+    private fun askHold() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Робот на опорі?")
+            .setMessage("Вмикай лише на стенді або з опорними коліщатами. При справжньому балансі на двох колесах робот перестане відчувати малий нахил і впаде.")
+            .setPositiveButton("Так, на опорі") { _, _ -> writeLine(cmdHold(true)) }
+            .setNegativeButton("Ні", null)
+            .show()
     }
 
     // коло лівого в мм,коло правого,відліків лівого,відліків правого
@@ -595,12 +651,18 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
 
         val brake = tenths(binding.etBrake.text)
         val brakeSpeed = binding.etBrakeSpeed.text.toString().toIntOrNull()
+        val brakeDelay = binding.etBrakeDelay.text.toString().toIntOrNull()
+        val holdLimit = tenths(binding.etHoldLimit.text)
+        val zero = listOf(tenths(binding.etZero0.text), tenths(binding.etZero1.text))
         val circ = listOf(tenths(binding.etCirc0.text), tenths(binding.etCirc1.text))
         val counts = listOf(binding.etCounts0, binding.etCounts1).map { it.text.toString().toIntOrNull() }
 
         val error = when {
             brake == null || brake !in 0..30 -> "Сила гальма: від 0 до 3"
             brakeSpeed == null || brakeSpeed !in 5..200 -> "Швидкість гальма: від 5 до 200 см/с"
+            brakeDelay == null || brakeDelay !in 0..2000 -> "Затримка гальма: від 0 до 2000 мс"
+            holdLimit == null || holdLimit !in 5..100 -> "Гасити кут: від 0.5 до 10 градусів"
+            zero.any { it == null || it !in -50..50 } -> "Нуль колеса: від -5 до 5 градусів"
             circ.any { it == null || it !in 100..2000 } -> "Довжина кола: від 10 до 200 см"
             counts.any { it == null || it !in 1..400 } -> "Відліків на оберт: від 1 до 400"
             else -> null
@@ -611,7 +673,10 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
         writeLine(cmdBrake(brake!!))
         writeLine(cmdBrakeSpeed(brakeSpeed!!))
+        writeLine(cmdBrakeDelay(brakeDelay!!))
+        writeLine(cmdHoldLimit(holdLimit!!))
         for (i in 0..1) {
+            writeLine(cmdZero(i, zero[i]!!))
             writeLine(cmdWheelLength(i, circ[i]!!))
             writeLine(cmdWheelCounts(i, counts[i]!!))
         }

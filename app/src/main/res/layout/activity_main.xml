@@ -257,7 +257,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Гальмо (режим «1 гіроплата + стіки»)"
+                android:text="Гальмо: режим «1 гіроплата + стіки», лише на прямій"
                 android:layout_marginTop="12dp" />
 
             <LinearLayout
@@ -303,6 +303,111 @@
                     android:inputType="number"
                     android:text="30" />
             </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Затримка після відпускання стіків, мс (0 - 2000)" />
+
+                <EditText
+                    android:id="@+id/etBrakeDelay"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="number"
+                    android:text="200" />
+            </LinearLayout>
+
+            <CheckBox
+                android:id="@+id/cbHold"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Стояти на місці, коли стіки відпущені (лише стенд або опорні коліщата)"
+                android:layout_marginTop="12dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Гасити кут гіроплати не більше, градусів (0.5 - 10)" />
+
+                <EditText
+                    android:id="@+id/etHoldLimit"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="numberDecimal"
+                    android:text="3.0" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Нуль лівого колеса, градусів (-5 - 5)" />
+
+                <EditText
+                    android:id="@+id/etZero0"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="numberDecimal|numberSigned"
+                    android:text="0.0" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Нуль правого колеса, градусів (-5 - 5)" />
+
+                <EditText
+                    android:id="@+id/etZero1"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="numberDecimal|numberSigned"
+                    android:text="0.0" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvHoldInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/text"
+                android:text="Напрямок руху: немає даних"
+                android:layout_marginTop="8dp" />
+
 
             <TextView
                 android:layout_width="match_parent"
@@ -418,7 +523,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Датчики Hall навхрест: лівому GPIO9, правому GPIO8" />
+                android:text="Датчики Hall навхрест: лівому GPIO9, правому GPIO8 (після зміни перезапусти плату)" />
         </LinearLayout>
 
         <!-- Спойлер: кнопки, що раніше стояли під стіками -->

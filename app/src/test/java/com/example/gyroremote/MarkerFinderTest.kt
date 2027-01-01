@@ -21,6 +21,7 @@ class MarkerFinderTest {
     private val w = 1280
     private val h = 720
     private val side = 0.15
+    private var sureCount = 0
 
     private fun cross(a: Vec, b: Vec) = Vec(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
     private fun unit(a: Vec) = a * (1 / a.length)
@@ -67,13 +68,14 @@ class MarkerFinderTest {
         Core.add(image, noise, image)
 
         val found = MarkerFinder().find(image, f, f, w / 2.0, h / 2.0, side, pose.up)
-        found.forEach { println("DBG id ${it.id} pos ${it.pos} n ${it.normal} top ${it.top} err ${it.error}") }
         assertEquals("знайдено міток, відстань ${(center - eye).length}", 1, found.size)
         val sight = MarkerFinder.toSight(found[0], pose, 0)
         assertEquals(7, sight.id)
         assertEquals(floor, sight.floor)
         val miss = (sight.pos - center).length * 100
         assertTrue("похибка місця $miss см, eye $eye roll $roll, знайдено ${sight.pos}, у камері ${found[0].pos}, err ${found[0].error}", miss < maxCm)
+        if (!sight.sure) return
+        sureCount++
         val turn = Math.toDegrees(wrapAngle(sight.dir - (if (floor) top else normal).azimuth))
         assertTrue("похибка повороту $turn°", Math.abs(turn) < 8)
     }
@@ -89,6 +91,8 @@ class MarkerFinderTest {
             check(Vec(0.0, 0.5, 0.0), wall, y, Vec(-0.8, 0.5, 3.2), Vec(0.2, 0.5, 0.0), roll, false, 12.0)
             check(Vec(0.0, 0.0, 0.0), y, unit(Vec(0.3, 0.0, -1.0)), Vec(0.0, 0.8, 1.0), Vec(0.0, 0.0, 0.0), roll, true, 4.0)
         }
+        // зблизька і збоку поворот має вимірюватись надійно
+        assertTrue("надійних поворотів $sureCount з 16", sureCount >= 8)
         // стіна, що дивиться на +X
         check(Vec(0.0, 0.5, 0.0), Vec(1.0, 0.0, 0.0), y, Vec(2.0, 1.0, 0.7), Vec(0.0, 0.6, 0.0), 90.0, false, 6.0)
         assertEquals(PI / 2, Vec(1.0, 0.0, 0.0).azimuth, 1e-9)

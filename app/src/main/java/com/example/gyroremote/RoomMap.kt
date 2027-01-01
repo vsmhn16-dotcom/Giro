@@ -41,8 +41,12 @@ class MapPoint(var name: String, val pos: Vec, val heading: Double)
 /**
  * Одне вимірювання мітки в координатах ARCore.
  * dir - куди дивиться мітка на стіні або куди показує її верх, якщо вона на підлозі.
+ * sure - чи можна вірити dir.
  */
-class MarkerSight(val id: Int, val pos: Vec, val dir: Double, val floor: Boolean, val distance: Double, val ms: Long)
+class MarkerSight(
+    val id: Int, val pos: Vec, val dir: Double, val floor: Boolean, val distance: Double, val ms: Long,
+    val sure: Boolean = true
+)
 
 /**
  * Де телефон на карті кімнати.
@@ -163,7 +167,7 @@ class RoomTracker {
         if (markers[s.id] == null) {
             if (!located || s.distance > SAVE_DISTANCE || list.size < SAVE_SIGHTS) return null
             val e = estimate(list) ?: return null
-            if (e.spread > SAVE_SPREAD) return null
+            if (e.spread > SAVE_SPREAD || e.dir == null) return null
             val m = MapMarker(s.id, "Мітка ${s.id}", toMap(e.pos), wrapAngle(e.dir + yaw), e.floor)
             markers[s.id] = m
             return m
@@ -172,14 +176,18 @@ class RoomTracker {
         return null
     }
 
-    private class Estimate(val pos: Vec, val dir: Double, val floor: Boolean, val spread: Double, val distance: Double)
+    /** dir = null - поворот мітки ще не виміряно надійно. */
+    private class Estimate(val pos: Vec, val dir: Double?, val floor: Boolean, val spread: Double, val distance: Double)
 
     private fun estimate(list: Collection<MarkerSight>): Estimate? {
         if (list.isEmpty()) return null
         fun mid(v: List<Double>) = v.sorted()[v.size / 2]
         val pos = Vec(mid(list.map { it.pos.x }), mid(list.map { it.pos.y }), mid(list.map { it.pos.z }))
-        val base = list.last().dir
-        val dir = base + mid(list.map { wrapAngle(it.dir - base) })
+        val good = list.filter { it.sure && it.distance <= YAW_DISTANCE }
+        val dir = if (good.size < KNOWN_SIGHTS) null else {
+            val base = good.last().dir
+            base + mid(good.map { wrapAngle(it.dir - base) })
+        }
         val floor = list.count { it.floor } * 2 > list.size
         return Estimate(pos, dir, floor, mid(list.map { (it.pos - pos).length }), mid(list.map { it.distance }))
     }
@@ -196,14 +204,16 @@ class RoomTracker {
         if (fresh.isEmpty()) return
 
         val newYaw = yawFromPair(seen) ?: run {
-            val near = fresh.filter { it.second.distance <= YAW_DISTANCE && it.first.floor == it.second.floor }
-            if (near.isEmpty()) {
+            // різниця між поворотом мітки на карті і тим, що бачимо
+            val turns = fresh.mapNotNull { (m, e, _) ->
+                if (e.dir == null || m.floor != e.floor) null else wrapAngle(m.dir - e.dir - yaw)
+            }
+            if (turns.isEmpty()) {
                 if (!located) return               // мітку видно здалеку: поворот ще ненадійний
                 yaw
             } else {
-                val turn = near.map { wrapAngle(it.first.dir - it.second.dir - yaw) }.average()
                 // одна мітка вимірює поворот грубо, тому вже відомий поворот міняємо потроху
-                yaw + if (located) turn * 0.1 else near.first().let { wrapAngle(it.first.dir - it.second.dir - yaw) }
+                yaw + if (located) turns.average() * 0.1 else turns.first()
             }
         }
         // місце - за мітками, які видно зараз, ближчі важать більше

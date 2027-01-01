@@ -33,8 +33,11 @@ class CameraPose(private val m: FloatArray) {
     val up get() = Vec(m[1].toDouble(), -m[5].toDouble(), -m[9].toDouble())
 }
 
-/** pos - центр мітки, normal - куди вона дивиться, top - куди її верхній край; усе в координатах знімка. */
-class FoundMarker(val id: Int, val pos: Vec, val normal: Vec, val top: Vec, val error: Double)
+/**
+ * pos - центр мітки, normal - куди вона дивиться, top - куди її верхній край; усе в координатах знімка.
+ * sure - поворот виміряно однозначно: здалеку мітка, повернута трохи ліворуч і трохи праворуч, однакова.
+ */
+class FoundMarker(val id: Int, val pos: Vec, val normal: Vec, val top: Vec, val error: Double, val sure: Boolean)
 
 /** Шукає мітки ArUco 4x4_50 на сірому знімку. */
 class MarkerFinder {
@@ -61,19 +64,14 @@ class MarkerFinder {
         for (i in corners.indices) {
             val c = corners[i]
             val image = MatOfPoint2f(*Array(4) { j -> c.get(0, j).let { Point(it[0], it[1]) } })
-            solve(shape, image, k, up)?.let { (pos, r, error) ->
-                result += FoundMarker(
-                    ids.get(i, 0)[0].toInt(), pos,
-                    Vec(r[2], r[5], r[8]), Vec(r[1], r[4], r[7]), error
-                )
-            }
+            solve(ids.get(i, 0)[0].toInt(), shape, image, k, up)?.let { result += it }
         }
         return result
     }
 
     // Квадрат на знімку має два можливі положення. Правильне обираємо за точністю і за тим,
     // що мітки висять рівно на стіні або лежать на підлозі.
-    private fun solve(shape: MatOfPoint3f, image: MatOfPoint2f, k: Mat, up: Vec): Triple<Vec, DoubleArray, Double>? {
+    private fun solve(id: Int, shape: MatOfPoint3f, image: MatOfPoint2f, k: Mat, up: Vec): FoundMarker? {
         val rs = ArrayList<Mat>()
         val ts = ArrayList<Mat>()
         val errors = Mat()
@@ -81,8 +79,7 @@ class MarkerFinder {
             shape, image, k, MatOfDouble(), rs, ts, false,
             Calib3d.SOLVEPNP_IPPE_SQUARE, Mat(), Mat(), errors
         )
-        var best: Triple<Vec, DoubleArray, Double>? = null
-        var bestCost = Double.MAX_VALUE
+        val options = ArrayList<Pair<Double, FoundMarker>>()
         for (i in rs.indices) {
             val rm = Mat()
             Calib3d.Rodrigues(rs[i], rm)
@@ -91,15 +88,18 @@ class MarkerFinder {
             val t = DoubleArray(3) { ts[i].get(it, 0)[0] }
             if (t[2] <= 0) continue
             val error = errors.get(i, 0)[0]
-            val upward = Vec(r[2], r[5], r[8]).dot(up)
+            val normal = Vec(r[2], r[5], r[8])
+            val upward = normal.dot(up)
             val tilt = minOf(abs(upward), abs(1 - upward))
-            val cost = error + 2 * tilt
-            if (cost < bestCost) {
-                bestCost = cost
-                best = Triple(Vec(t[0], t[1], t[2]), r, error)
-            }
+            options += error + 2 * tilt to
+                FoundMarker(id, Vec(t[0], t[1], t[2]), normal, Vec(r[1], r[4], r[7]), error, true)
         }
-        return best
+        options.sortBy { it.first }
+        val best = options.firstOrNull() ?: return null
+        val other = options.getOrNull(1) ?: return best.second
+        val same = best.second.normal.dot(other.second.normal) > 0.99      // менше 8 градусів - байдуже
+        val sure = same || other.first > best.first * 1.5 + 0.05
+        return best.second.let { FoundMarker(id, it.pos, it.normal, it.top, it.error, sure) }
     }
 
     companion object {
@@ -108,7 +108,7 @@ class MarkerFinder {
             val normal = pose.direction(f.normal)
             val floor = normal.y > 0.7
             val dir = if (floor) pose.direction(f.top) else normal
-            return MarkerSight(f.id, pose.point(f.pos), dir.azimuth, floor, f.pos.length, ms)
+            return MarkerSight(f.id, pose.point(f.pos), dir.azimuth, floor, f.pos.length, ms, f.sure)
         }
     }
 }

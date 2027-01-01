@@ -32,14 +32,12 @@ jobs:
       - name: Check marker detection
         run: |
           set -o pipefail
-          ./gradlew testDebugUnitTest --no-daemon 2>&1 | tee test.log || { echo "::error::$(grep -vE '^> Task|^w: |^$' test.log | head -70 | cut -c1-220 | sed ':a;N;$!ba;s/
-/%0A/g')"; exit 1; }
+          ./gradlew testDebugUnitTest --no-daemon 2>&1 | tee test.log || { echo "::error::$(grep -vE '^> Task|^w: |^$' test.log | head -70 | cut -c1-220 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
 
       - name: Build debug APK
         run: |
           set -o pipefail
-          ./gradlew assembleDebug --no-daemon 2>&1 | tee build.log || { echo "::error::$(grep -vE '^> Task|^w: |^$' build.log | head -70 | cut -c1-220 | sed ':a;N;$!ba;s/
-/%0A/g')"; exit 1; }
+          ./gradlew assembleDebug --no-daemon 2>&1 | tee build.log || { echo "::error::$(grep -vE '^> Task|^w: |^$' build.log | head -70 | cut -c1-220 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

@@ -67,12 +67,13 @@ class MarkerFinderTest {
         Core.add(image, noise, image)
 
         val found = MarkerFinder().find(image, f, f, w / 2.0, h / 2.0, side, pose.up)
+        found.forEach { println("DBG id ${it.id} pos ${it.pos} n ${it.normal} top ${it.top} err ${it.error}") }
         assertEquals("знайдено міток, відстань ${(center - eye).length}", 1, found.size)
         val sight = MarkerFinder.toSight(found[0], pose, 0)
         assertEquals(7, sight.id)
         assertEquals(floor, sight.floor)
         val miss = (sight.pos - center).length * 100
-        assertTrue("похибка місця $miss см", miss < maxCm)
+        assertTrue("похибка місця $miss см, eye $eye roll $roll, знайдено ${sight.pos}, у камері ${found[0].pos}, err ${found[0].error}", miss < maxCm)
         val turn = Math.toDegrees(wrapAngle(sight.dir - (if (floor) top else normal).azimuth))
         assertTrue("похибка повороту $turn°", Math.abs(turn) < 8)
     }

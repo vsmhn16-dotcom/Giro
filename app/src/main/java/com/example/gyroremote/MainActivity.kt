@@ -327,6 +327,14 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         }
 
         binding.btnConnect.setOnClickListener { connect() }
+        binding.btnPermissions.setOnClickListener { startActivity(Intent(this, PermissionsActivity::class.java)) }
+        binding.btnRoom.setOnClickListener {
+            if (footWasOn) {
+                Toast.makeText(this, "Спершу зніми галочку «Нога є»: з того екрана мотори не вимкнути", Toast.LENGTH_LONG).show()
+            } else {
+                startActivity(Intent(this, RoomActivity::class.java))
+            }
+        }
 
         // спойлери
         // Працює лише один набір стіків: відкриваєш один - другий закривається

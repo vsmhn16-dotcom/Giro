@@ -25,8 +25,29 @@
             android:id="@+id/btnConnect"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Підключити USB"
-            android:layout_marginBottom="12dp" />
+            android:text="Підключити USB" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="12dp">
+
+            <Button
+                android:id="@+id/btnRoom"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Камера і карта" />
+
+            <Button
+                android:id="@+id/btnPermissions"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="8dp"
+                android:text="Дозволи" />
+        </LinearLayout>
 
         <!-- Спойлер: один стік на два колеса і кнопки пригальмовування -->
         <TextView

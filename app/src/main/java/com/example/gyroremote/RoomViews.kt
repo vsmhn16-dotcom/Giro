@@ -118,7 +118,10 @@ class RoomMapView(context: Context) : View(context) {
     private val d = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WHITE }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = WHITE
+        setShadowLayer(3 * d, 0f, 0f, 0xFF000000.toInt())      // читається і поверх ліній
+    }
     private val path = Path()
     private var tracker: RoomTracker? = null
     private var target: MapPoint? = null
@@ -154,7 +157,7 @@ class RoomMapView(context: Context) : View(context) {
         fun sx(x: Double) = width / 2f + ((x - midX) * scale).toFloat()
         fun sy(z: Double) = height / 2f + ((z - midZ) * scale).toFloat()
 
-        line.color = 0xFF333333.toInt()
+        line.color = 0xFF5A5A5A.toInt()
         line.strokeWidth = d
         var gx = Math.floor(midX - width / 2.0 / scale)
         while (sx(gx) < width) {
@@ -189,7 +192,7 @@ class RoomMapView(context: Context) : View(context) {
                     x, y, x + (Math.sin(m.dir) * 12 * d).toFloat(), y + (Math.cos(m.dir) * 12 * d).toFloat(), line
                 )
             }
-            if (big) canvas.drawText(m.name, x + 7 * d, y - 6 * d, text)
+            if (big) canvas.drawText(m.name, x - 6 * d, y + 20 * d, text)   // під міткою, щоб не зливалось із точками
         }
         for (p in t.points) {
             fill.color = if (p === target) ORANGE else BLUE

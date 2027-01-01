@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -20,6 +19,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
+import com.google.android.material.button.MaterialButton
 import com.google.ar.core.ArCoreApk
 
 /** Один екран з усім, що телефон має дозволити застосунку. */
@@ -128,7 +128,7 @@ class PermissionsActivity : AppCompatActivity() {
                 textSize = 15f
                 setTextColor(if (i.ok) 0xFF2ECC71.toInt() else ink)
             }, LinearLayout.LayoutParams(0, wrap, 1f))
-            if (!i.ok) row.addView(Button(this).apply {
+            if (!i.ok) row.addView(MaterialButton(this).apply {
                 text = i.button
                 isAllCaps = false
                 setOnClickListener { i.action() }
@@ -136,12 +136,12 @@ class PermissionsActivity : AppCompatActivity() {
             list.addView(row)
         }
         val missing = (listOf(Manifest.permission.CAMERA) + bluetoothPermissions()).filter { !granted(it) }
-        if (missing.isNotEmpty()) list.addView(Button(this).apply {
+        if (missing.isNotEmpty()) list.addView(MaterialButton(this).apply {
             text = "Дозволити все"
             isAllCaps = false
             setOnClickListener { ask.launch(missing.toTypedArray()) }
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, wrap).apply { topMargin = dp(16) })
-        list.addView(Button(this).apply {
+        list.addView(MaterialButton(this).apply {
             text = "Назад"
             isAllCaps = false
             setOnClickListener { finish() }

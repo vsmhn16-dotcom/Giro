@@ -14,7 +14,6 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -24,6 +23,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
@@ -147,7 +147,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         bottom.addView(guide, LinearLayout.LayoutParams(match, wrap))
         val row = LinearLayout(this)
         fun button(title: String, action: () -> Unit) = row.addView(
-            Button(this).apply {
+            MaterialButton(this).apply {
                 text = title
                 textSize = 13f
                 isAllCaps = false

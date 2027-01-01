@@ -93,6 +93,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         private fun cmdBrakeSpeed(cms: Int) = "Y:$cms\n"
         private fun cmdBrakeDelay(ms: Int) = "Z:$ms\n"
         private fun cmdHold(on: Boolean) = "N:${if (on) 1 else 0}\n"
+        private fun cmdHoldSpeed(cms: Int) = "P:$cms\n"
         private fun cmdHoldLimit(tenths: Int) = "L:$tenths\n"
         private fun cmdZero(wheel: Int, tenths: Int) = "T$wheel:$tenths\n"
         private fun cmdWheelLength(wheel: Int, mm: Int) = "O$wheel:$mm\n"
@@ -274,11 +275,11 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.btnApplyWheels.setOnClickListener { applyWheels() }
         binding.btnApplyMix.setOnClickListener {
             val degrees = binding.etMix.text.toString().replace(',', '.').toDoubleOrNull()
-            if (degrees != null && degrees in 0.1..10.0) {
+            if (degrees != null && degrees in 0.1..30.0) {
                 writeLine(cmdMix(Math.round(degrees * 10).toInt()))
                 Toast.makeText(this, "Поправка: до $degrees°", Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(this, "Введи число від 0.1 до 10", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Введи число від 0.1 до 30", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -559,16 +560,16 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.tvNotice.text = when (code) {
             "1" -> "Спершу зніми галочку \"нога є\", потім міняй режим або датчики"
             "2" -> "Не увімкнено: нахил понад 15°. Постав рівно і спробуй ще раз"
-            "3" -> "Мотори вимкнено: нахил понад 30°, робот упав"
+            "3" -> "Мотори вимкнено: нахил понад 35°, робот упав"
             "4" -> "Мотори вимкнено: немає сигналу потрібної гіроплати"
             "5" -> "Гальмо скасовано: швидкість росла. Перевір, чи датчики Hall не навхрест"
-            "6" -> "Мотори вимкнено: колеса не вдалось зупинити. Підбери нуль коліс або перевір датчики Hall"
+            "6" -> "Не вдалось утримати колесо. Дай газ кілька разів, щоб плата знову визначила напрямок датчиків Hall"
             else -> return
         }
         binding.tvNotice.visibility = View.VISIBLE
         mainHandler.removeCallbacks(hideNoticeTask)
         // відмови зникають самі, а причина зупинки лишається до наступного увімкнення
-        if (code == "1" || code == "2" || code == "5") mainHandler.postDelayed(hideNoticeTask, 8000)
+        if (code == "1" || code == "2" || code == "5" || code == "6") mainHandler.postDelayed(hideNoticeTask, 8000)
     }
 
     // коди esp_reset_reason() з прошивки
@@ -586,17 +587,18 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         binding.tvHall1.text = "Праве: ${speedText[1]}\n${hallText[1]}"
     }
 
-    // сила гальма в десятих,швидкість повного гальма см/с,Hall навхрест,затримка мс
+    // сила гальма в десятих,швидкість повного гальма см/с,Hall навхрест,затримка мс,швидкість утримання см/с
     private fun showBrake(data: String) {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
-        if (v.size != 4) return
+        if (v.size != 5) return
         syncingFromBoard = true
         binding.cbHallSwap.isChecked = v[2] == 1
         syncingFromBoard = false
-        val numbers = listOf(v[0], v[1], v[3])
+        val numbers = listOf(v[0], v[1], v[3], v[4])
         if (numbers != shownBrake) {
             shownBrake = numbers
             binding.etBrakeDelay.setText(v[3].toString())
+            binding.etHoldSpeed.setText(v[4].toString())
             binding.etBrake.setText(String.format(Locale.US, "%.1f", v[0] / 10.0))
             binding.etBrakeSpeed.setText(v[1].toString())
         }
@@ -621,9 +623,16 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         val v = data.split(",").map { it.toIntOrNull() ?: return }
         if (v.size != 5) return
         syncingFromBoard = true
-        binding.cbHold.isChecked = v[0] == 1
+        binding.cbHold.isChecked = v[0] != 0
         syncingFromBoard = false
-        binding.tvHoldInfo.text = "Датчики Hall\n" +
+        val holding = when (v[0]) {
+            0 -> "вимкнено"
+            1 -> "чекає зупинки"
+            2 -> "тримає ліве колесо"
+            3 -> "тримає праве колесо"
+            else -> "ТРИМАЄ обидва колеса"
+        }
+        binding.tvHoldInfo.text = "Утримання: $holding\nДатчики Hall\n" +
             "Ліве (GPIO8, 6, 10): ${hallState(v[4], 0)}\nПраве (GPIO9, 7, 11): ${hallState(v[4], 1)}"
         val numbers = v.subList(1, 4)
         if (numbers != shownHold) {
@@ -662,6 +671,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         val brake = tenths(binding.etBrake.text)
         val brakeSpeed = binding.etBrakeSpeed.text.toString().toIntOrNull()
         val brakeDelay = binding.etBrakeDelay.text.toString().toIntOrNull()
+        val holdSpeed = binding.etHoldSpeed.text.toString().toIntOrNull()
         val holdLimit = tenths(binding.etHoldLimit.text)
         val zero = listOf(tenths(binding.etZero0.text), tenths(binding.etZero1.text))
         val circ = listOf(tenths(binding.etCirc0.text), tenths(binding.etCirc1.text))
@@ -671,7 +681,8 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             brake == null || brake !in 0..30 -> "Сила гальма: від 0 до 3"
             brakeSpeed == null || brakeSpeed !in 5..200 -> "Швидкість гальма: від 5 до 200 см/с"
             brakeDelay == null || brakeDelay !in 0..2000 -> "Затримка гальма: від 0 до 2000 мс"
-            holdLimit == null || holdLimit !in 5..100 -> "Гасити кут: від 0.5 до 10 градусів"
+            holdSpeed == null || holdSpeed !in 3..50 -> "Швидкість утримання: від 3 до 50 см/с"
+            holdLimit == null || holdLimit !in 5..300 -> "Гасити кут: від 0.5 до 30 градусів"
             zero.any { it == null || it !in -50..50 } -> "Нуль колеса: від -5 до 5 градусів"
             circ.any { it == null || it !in 100..2000 } -> "Довжина кола: від 10 до 200 см"
             counts.any { it == null || it !in 1..400 } -> "Відліків на оберт: від 1 до 400"
@@ -684,6 +695,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         writeLine(cmdBrake(brake!!))
         writeLine(cmdBrakeSpeed(brakeSpeed!!))
         writeLine(cmdBrakeDelay(brakeDelay!!))
+        writeLine(cmdHoldSpeed(holdSpeed!!))
         writeLine(cmdHoldLimit(holdLimit!!))
         for (i in 0..1) {
             writeLine(cmdZero(i, zero[i]!!))

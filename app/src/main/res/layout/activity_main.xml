@@ -185,7 +185,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Стік до упору додає, градусів (0.1 - 10)"
+                android:text="Стік до упору додає, градусів (0.1 - 30)"
                 android:layout_marginTop="12dp" />
 
             <LinearLayout
@@ -331,7 +331,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Стояти на місці, коли стіки відпущені (лише стенд або опорні коліщата)"
+                android:text="Стояти на місці: вмикається само, коли стіки відпущені і колесо майже зупинилось (лише стенд або опорні коліщата)"
                 android:layout_marginTop="12dp" />
 
             <LinearLayout
@@ -345,7 +345,29 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:textColor="@color/text"
-                    android:text="Гасити кут гіроплати не більше, градусів (0.5 - 10)" />
+                    android:text="Вмикати, коли колесо повільніше за, см/с (3 - 50)" />
+
+                <EditText
+                    android:id="@+id/etHoldSpeed"
+                    android:layout_width="96dp"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text"
+                    android:inputType="number"
+                    android:text="10" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textColor="@color/text"
+                    android:text="Гасити кут гіроплати не більше, градусів (0.5 - 30)" />
 
                 <EditText
                     android:id="@+id/etHoldLimit"

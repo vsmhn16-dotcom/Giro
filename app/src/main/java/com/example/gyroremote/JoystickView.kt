@@ -85,4 +85,12 @@ class JoystickView @JvmOverloads constructor(
     }
 
     fun currentValue(): Int = currentValue
+
+    /** Повертає стік у центр, нічого не надсилаючи. */
+    fun reset() {
+        active = false
+        knobOffsetY = 0f
+        currentValue = 0
+        invalidate()
+    }
 }

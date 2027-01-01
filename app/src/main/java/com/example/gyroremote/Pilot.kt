@@ -137,7 +137,7 @@ class Pilot {
                         enter(Mode.LEARN_PAUSE, now)
                         zero
                     }
-                    now - since > 5000 -> halt("Не зміг повернути. Колеса вільні? Робот не впирається?")
+                    now - since > 7000 -> halt("Не зміг повернути. Колеса вільні? Робот не впирається?")
                     else -> Order(0, LEARN_SPIN.toInt())
                 }
             }

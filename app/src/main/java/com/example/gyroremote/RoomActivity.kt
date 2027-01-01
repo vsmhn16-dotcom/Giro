@@ -267,6 +267,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (pilot.active) {
             pilot.stop(why)
             say(why)
+        } else if (holding) {                    // вже стоїть - другий СТОП повністю віддає робота материнці
+            holding = false
+            Board.release()
+            say("Автопілот вимкнено, баланс тримає материнка")
         }
         drive()                                  // нульова команда йде відразу, не чекаючи черги
     }
@@ -624,6 +628,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val lines = mutableListOf<String>()
         if (!openCvReady) lines += "Пошук міток не запустився"
         driveText(now)?.let { lines += it }
+        if (Board.notice.isNotEmpty() && !Board.motors) lines += Board.notice
         lines += when {
             now < noticeUntil && notice.isNotEmpty() -> notice
             !tracker.located && visible.isNotEmpty() -> "Бачу мітку. Підійди ближче, до 2 м"

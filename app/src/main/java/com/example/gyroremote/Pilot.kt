@@ -198,7 +198,7 @@ class Pilot {
         if (pos.floorDistance(movePos) > 0.1) {
             movePos = pos
             moveSince = now
-        } else if (now - moveSince > 6000) {
+        } else if (now - moveSince > 8000) {
             return halt("Стоп: колеса крутять, а робот не їде. Щось заважає?")
         }
         // до точки під'їжджаємо дедалі повільніше

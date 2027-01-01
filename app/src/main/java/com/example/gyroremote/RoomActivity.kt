@@ -742,7 +742,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         choose(
             "Меню",
             listOf("Мітки (${tracker.markers.size})", "Точки (${tracker.points.size})", "Розмір мітки: ${store.markerMm} мм", "Дозволи", "Нова карта (стерти все)",
-                String.format(Locale.US, "Швидкість: %.1f км/год", pilot.maxSpeed * 0.036), "Вивчити рух заново")
+                String.format(Locale.US, "Швидкість: %.1f км/год", pilot.maxSpeed * 0.036), "Вивчити рух заново",
+                "Сила автопілота: " + if (Board.autoDegrees > 0) "${Board.autoDegrees}°" else "невідомо")
         ) { i ->
             when (i) {
                 0 -> showMarkers()
@@ -764,6 +765,17 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                     choose("Найбільша швидкість", speeds.map { String.format(Locale.US, "%.1f км/год", it * 0.036) }) { k ->
                         pilot.maxSpeed = speeds[k]
                         store.savePilot(pilot)
+                    }
+                }
+                7 -> {
+                    val send = Board.send
+                    if (send == null || Board.autoDegrees == 0) {
+                        toast("Підключи плату з новою прошивкою")
+                    } else {
+                        val degrees = listOf(8, 12, 15, 18, 21, 25)
+                        choose("Найбільший кут автопілота", degrees.map { "$it°" + if (it == 15) " (звичайно)" else "" }) { k ->
+                            send("H:${degrees[k]}\n")
+                        }
                     }
                 }
                 6 -> {

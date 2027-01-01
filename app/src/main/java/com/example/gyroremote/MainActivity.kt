@@ -548,8 +548,10 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
                 }
             }
         } else if (line.startsWith("K:")) {
-            // стан автопілота,кут рівноваги,тяга нахилу
-            line.substring(2).split(",").firstOrNull()?.toIntOrNull()?.let { Board.heardAuto(it) }
+            // стан автопілота,кут рівноваги,тяга нахилу,найбільший кут
+            val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
+            Board.heardAuto(v[0])
+            if (v.size == 4) Board.autoDegrees = v[3]
         } else if (line.startsWith("G:")) {
             // швидкість, десяті км/год; нахил і підмішаний кут, десяті градуса; стан
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }

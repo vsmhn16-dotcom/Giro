@@ -70,7 +70,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private var notice = ""
     private var noticeUntil = 0L
 
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
     private var installAsked = false
     private var cameraAsked = false
     private var running = false
@@ -483,6 +483,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val free = ('А'..'Я').map { it.toString() }.firstOrNull { n -> tracker.points.none { it !== p && it.name == n } } ?: "Точка"
         p.name = free
         store.save(tracker)
+        if (tracker.markers.isEmpty()) toast("Міток на карті ще нема: без них точка зникне, коли закриєш цей екран")
         askText("Точку записано. Як назвати?", free) {
             p.name = it
             store.save(tracker)

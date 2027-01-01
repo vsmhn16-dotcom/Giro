@@ -276,7 +276,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:textColor="@color/text"
-                android:text="Гальмувати, коли відпускаю стік (їдучи прямо)"
+                android:text="Гальмувати, коли відпускаю стік або тягну його проти руху"
                 android:layout_marginTop="8dp" />
 
             <LinearLayout

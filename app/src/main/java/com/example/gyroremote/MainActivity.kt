@@ -685,7 +685,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         if (!known) {
             lines += "Плата ще вивчає напрямок коліс. Поїздь прямо вперед-назад кілька разів, гальмо ввімкнеться само"
         } else if (v[0] < LEARN_RUNS) {
-            lines += "Навчання: ${v[0]} з $LEARN_RUNS гальмувань. Розганяйся на різну швидкість і відпускай стік"
+            lines += "Навчання: ${v[0]} з $LEARN_RUNS гальмувань. Розганяйся на різну швидкість і гальмуй"
         } else {
             lines += "Вивчено гальмувань: ${v[0]}. Графік далі уточнюється сам"
         }
@@ -696,10 +696,9 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             3 -> "збій датчиків Hall, перевір дроти"
             4 -> "нахил не мінявся, ніби робот на підставці"
             5 -> "швидкість була менша за 1 км/год"
-            6 -> "це був поворот"
             else -> null
         }
-        if (why != null) lines += "Після останнього відпускання стіків гальма не було: $why"
+        if (why != null) lines += "Після відпускання стіків гальма не було: $why"
         if (v[2] and 16 != 0) lines += "Робот на підставці: нахил не міняється, гальмо не працює"
         binding.tvLearn.text = lines.joinToString("\n")
 

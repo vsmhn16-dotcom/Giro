@@ -145,7 +145,7 @@ class BrakeGraphView @JvmOverloads constructor(
 
         if (brake.isEmpty()) {
             label(c, "Ще не було гальмувань", left + 12 * density, (top1 + bottom1) / 2, INK_SOFT)
-            label(c, "Розженись прямо і відпусти стік", left + 12 * density, (top2 + bottom2) / 2 - 8 * density, INK_SOFT)
+            label(c, "Розженись і відпусти стік", left + 12 * density, (top2 + bottom2) / 2 - 8 * density, INK_SOFT)
             return
         }
 

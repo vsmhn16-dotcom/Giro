@@ -16,7 +16,7 @@ object Walls {
     private class Wall(val a: Vec, val u: Vec, val n: Vec, val length: Double, val top: Double, val low: Boolean)
 
     fun grow(t: Scan.Tiles, edges: List<Edge>, size: Double, floorY: Double, high: Double, turn: Double): Scan.Tiles {
-        val lines = edges.filter { it.drawn && !it.upright && flat(it.b - it.a).length > 0.2 }
+        val lines = edges.filter { it.drawn && !it.upright && flat(it.b - it.a).length > if (it.curve) 0.05 else 0.2 }
         if (lines.isEmpty() || high <= 0) return t
         val posts = edges.filter { it.drawn && it.upright }
         val ring = contour(lines)
@@ -89,7 +89,7 @@ object Walls {
      * двері. null - лінії не сходяться в коло.
      */
     fun contour(all: List<Edge>): List<Vec>? {
-        val lines = all.filter { !it.upright && flat(it.b - it.a).length > 0.2 }
+        val lines = all.filter { !it.upright && flat(it.b - it.a).length > if (it.curve) 0.05 else 0.2 }
         if (lines.size < 3) return null
         fun end(i: Int) = flat(if (i % 2 == 0) lines[i / 2].a else lines[i / 2].b)
         val link = IntArray(lines.size * 2) { -1 }

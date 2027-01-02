@@ -454,7 +454,7 @@ class Scan(size: Double = 0.05) {
         }
         for (g in faces) if (g.upright) vote(g.normal.azimuth + turn, g.area * 100)
         // намальоване людиною важливіше: ряди стануть паралельно до її ліній
-        for (e in drawn) if (!e.upright) vote(e.along.azimuth + turn, e.length * 1e5)
+        for (e in drawn) if (!e.upright && !e.curve) vote(e.along.azimuth + turn, e.length * 1e5)
         if (bins.sum() < 250) return
         val best = bins.indices.maxByOrNull { bins[it] * 2 + bins[(it + 1) % 45] + bins[(it + 44) % 45] } ?: return
         // точніше, ніж два градуси: середнє з трьох сусідніх

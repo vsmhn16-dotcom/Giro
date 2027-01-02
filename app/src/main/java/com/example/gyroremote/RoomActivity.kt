@@ -90,6 +90,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private companion object {
         const val DETECT_EVERY_MS = 150L
         val ALL_KINDS = (1 shl Scan.Kind.values().size) - 1
+        const val LASSO_HINT = "🧲 Приціл трохи вище за палець. Веди його вздовж краю підлоги, можна йти вздовж стіни. Кут чи метр - і лінія вирівняється"
         const val STRANGE = "Не впізнаю кімнату, тому сам туди не поїду. Поводь мною по стінах."
         val DAYS = listOf("неділя", "понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота")
         val MONTHS = listOf("січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня")
@@ -205,6 +206,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private var cornerGuess: RoomMatch.Place? = null
     private val looks = LinkedHashMap<String, CornerLook>()  // кути, які бачили щойно: за ними видно розмір кімнати
     private var toldStretch = false
+
+    // магнітне ласо: приціл рухає головний потік, край шукає worker
+    private var lasso: Lasso? = null
+    private var lassoOn = true
+    private var lassoEdges = listOf<Edge>()                  // лінії, які вже вирівнялись
+    private var risen = listOf<Edge>()
+    private val magnet = Magnet()
+    @Volatile private var lassoAim: Vec? = null              // місце на підлозі під прицілом
+    @Volatile private var lassoHint: Pair<Vec, Vec>? = null
+    @Volatile private var lassoFresh = false
+    private val growWalls = Runnable { raiseWalls() }
+    private var lassoPending = false                         // палець торкнувся, першої точки ще нема
+    private var wasClosed = false
+    private var lassoDown = false
+    private var lassoTurn = 0                                // лише потік worker
 
     /** Покрокове розтягування карти: які кути ще треба показати. */
     private class Tour(val all: List<String>) {
@@ -368,6 +384,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         anchors = emptyList()
         looks.clear()
         endTour()
+        dropLasso()
         loadCorners()
     }
 
@@ -390,6 +407,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         overlay.onFloor = { onFloorTouched(it) }
         overlay.onPark = { savePark() }
         overlay.onLine = { onLineDrawn(it) }
+        overlay.onLasso = { onLasso(it) }
         overlay.onTouched = { eraseLine(it) }
         overlay.onOrbit = { turn, lift, zoom -> moveOrbit(turn, lift, zoom) }
         map = RoomMapView(this)
@@ -1177,7 +1195,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val kinds = parkPrefs.getInt("kinds", ALL_KINDS)
         scan.only = if (scanning || kinds == ALL_KINDS) null else Scan.Kind.values().filter { kinds shr it.ordinal and 1 == 1 }.toSet()
         scan.oneWall = !scanning && parkPrefs.getBoolean("oneWall", false)
-        scan.wallHigh = if (scanning || !parkPrefs.getBoolean("walls", false)) 0.0 else parkPrefs.getInt("wallHigh", 200) / 100.0
+        scan.wallHigh = if (scanning || !parkPrefs.getBoolean("walls", false)) 0.0 else parkPrefs.getInt("wallHigh", 100) / 100.0
         val m = if (scan.nothing) null else scan.mesh()
         mesh = m
         if (!scanning) {
@@ -1247,23 +1265,29 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         if (!ready()) return
         closeEditor()
+        dropLasso()
+        wasClosed = Walls.contour(tracker.edges) != null
         overlay.edit = Edit.LINES
         map.lines = true
         showLinesBar()
-        say(if (tracker.floorY == null) "Повільно поводи камерою по підлозі, щоб я її побачив" else "Веди пальцем уздовж краю підлоги. Лінія сама дотягнеться до кута")
+        say(if (tracker.floorY == null) "Повільно поводи камерою по підлозі, щоб я її побачив" else if (lassoOn) LASSO_HINT else "Веди пальцем уздовж краю підлоги. Лінія сама дотягнеться до кута")
         showToggles()
     }
 
     private fun showLinesBar() {
         editBar.removeAllViews()
-        fun tool(upright: Boolean) {
+        overlay.lasso = lassoOn
+        fun tool(magnetic: Boolean, upright: Boolean) {
+            lassoOn = magnetic
             overlay.drawUpright = upright
             map.upright = upright
             showLinesBar()
-            say(if (upright) "Веди пальцем від підлоги вгору вздовж кута" else "Веди пальцем уздовж краю підлоги")
+            say(if (magnetic) LASSO_HINT else if (upright) "Веди пальцем від підлоги вгору вздовж кута" else "Веди пальцем уздовж краю підлоги")
         }
-        add(editBar, icon("➖", "Край підл.", if (!overlay.drawUpright) PICKED else OFF) { tool(false) })
-        add(editBar, icon("↕️", "Вертикаль", if (overlay.drawUpright) PICKED else OFF) { tool(true) })
+        add(editBar, icon("🧲", "Ласо", if (lassoOn) PICKED else OFF) { tool(true, false) })
+        // другий дотик міняє край підлоги на вертикальний кут
+        val upright = overlay.drawUpright
+        add(editBar, icon(if (upright) "↕️" else "➖", if (upright) "Вертикаль" else "Пряма", if (!lassoOn) PICKED else OFF) { tool(false, if (lassoOn) upright else !upright) })
         add(editBar, icon("🔍", "На карті") {
             mapBig = !mapBig
             placeMap()
@@ -1272,7 +1296,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val walls = parkPrefs.getBoolean("walls", false)
         add(editBar, icon("🏗️", "Стіни", if (walls) ON else OFF) { setWalls(!walls) })
         add(editBar, icon("↩️", "Прибрати") {
-            if (tracker.edges.isNotEmpty()) tracker.edges.removeAt(tracker.edges.size - 1)
+            tracker.edges.lastOrNull()?.let { tracker.edges.removeAll(arcOf(it).toSet()) }
+            dropLasso()
             applyLines()
         })
         add(editBar, icon("🗑️", "Стерти") {
@@ -1300,10 +1325,135 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         )
     }
 
+    // ==================== Магнітне ласо ====================
+
+    /** Дуга складається з коротких шматочків: стираємо її всю. */
+    private fun arcOf(e: Edge): List<Edge> {
+        if (!e.curve) return listOf(e)
+        val out = arrayListOf(e)
+        var i = 0
+        while (i < out.size) {
+            val c = out[i++]
+            for (o in tracker.edges) if (o.curve && o !in out && listOf(o.a, o.b).any { p -> p.floorDistance(c.a) < 0.02 || p.floorDistance(c.b) < 0.02 }) out += o
+        }
+        return out
+    }
+
+    private fun dropLasso() {
+        ticker.removeCallbacks(growWalls)
+        lasso = null
+        lassoHint = null
+        lassoEdges = emptyList()
+        risen = emptyList()
+        overlay.lassoTrail = emptyList()
+    }
+
+    private fun onLasso(down: Boolean) {
+        if (down) {
+            if (tracker.floorY == null) toast("Ще не бачу підлоги. Повільно поводи камерою по підлозі")
+            lassoFresh = true
+            lassoHint = null
+            lassoDown = true
+            lassoAim = overlay.lassoAim()
+            lassoPending = true
+            return
+        }
+        lassoDown = false
+        lassoAim = null
+        lassoPending = false
+        if (lasso?.end() == true) straighten()
+        overlay.lassoTrail = emptyList()
+        overlay.invalidate()
+    }
+
+    /** Потік worker: край підлоги біля прицілу. Без чіткого краю лишається місце під самим прицілом. */
+    private fun pullLasso(grey: ByteArray, lens: Lens3, aim: Vec) {
+        if (lassoFresh) {
+            lassoFresh = false
+            magnet.reset()
+        }
+        if (lens.far(aim) < 0.3) return
+        val hint = lassoHint?.let { (p, d) ->
+            val q = p + d * 0.2
+            if (lens.far(p) < 0.3 || lens.far(q) < 0.3) null else doubleArrayOf(lens.u(p), lens.v(p), kotlin.math.atan2(lens.v(q) - lens.v(p), lens.u(q) - lens.u(p)))
+        }
+        val reach = minOf(lens.w, lens.h) * 0.055
+        val hit = magnet.pull(grey, lens.w, lens.h, lens.u(aim), lens.v(aim), reach, hint)
+        val at = hit?.let { h ->
+            val r = lens.ray(h.u, h.v)
+            if (r.y > -0.05) null else lens.eye + r * ((aim.y - lens.eye.y) / r.y)
+        }?.takeIf { it.floorDistance(aim) < 0.35 }
+        runOnUiThread { if (!isFinishing) onLassoPoint(at ?: aim, at != null) }
+    }
+
+    private fun onLassoPoint(p: Vec, strong: Boolean) {
+        if (!lassoDown || overlay.edit != Edit.LINES) return
+        val at = overlay.fit.back(p)
+        // стіни кімнати здебільшого під прямим кутом: напрямок беремо з того, що вже намальовано
+        val l = lasso ?: Lasso(tracker.edges.filter { !it.upright && !it.curve && it.length > 0.7 }.maxByOrNull { it.length }?.along?.azimuth).also { lasso = it }
+        if (lassoPending) {
+            lassoPending = false
+            l.begin(at)
+        }
+        val grown = l.add(at, strong, tracker.position)
+        overlay.lassoTrail = l.trail.map { Vec(it.x, at.y, it.z) }
+        overlay.lassoStrong = strong
+        lassoHint = l.ahead()?.let { (a, d) -> overlay.fit.of(Vec(a.x, at.y, a.z)).let { q -> q to overlay.fit.of(Vec(a.x + d.x, at.y, a.z + d.z)) - q } }
+        if (grown) straighten()
+        overlay.invalidate()
+    }
+
+    /** Лінія дійшла до кута або пройшла метр: стає рівною, а за секунду з неї росте стіна. */
+    private fun straighten() {
+        val l = lasso ?: return
+        val floor = tracker.floorY ?: return
+        fun v(p: Vec) = Vec(p.x, floor, p.z)
+        val news = l.pieces().flatMap { piece ->
+            piece.path.zipWithNext { a, b ->
+                val e = Edge(v(a), v(b), false, curve = piece.arc)
+                val n = Vec(e.along.z, 0.0, -e.along.x)
+                e.inward = if (n.dot(piece.eye - a) >= 0) n else n * -1.0
+                e
+            }
+        }
+        if (news.isEmpty()) return
+        tracker.edges.removeAll(lassoEdges.toSet())
+        // ту саму стіну обводили раніше: нова лінія заступає стару
+        tracker.edges.removeAll { old ->
+            !old.upright && news.any { n -> Edges.same(n, old) && listOf(old.a, old.b).all { Lasso.away(n.a, n.b, it) < 0.3 } }
+        }
+        tracker.edges += news
+        lassoEdges = news
+        linesNow = linesNow.filter { it.upright || !it.drawn } + tracker.edges.filter { !it.upright }
+        overlay.edges = linesNow
+        map.edges = linesNow
+        overlay.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+        ticker.removeCallbacks(growWalls)
+        ticker.postDelayed(growWalls, 1000)
+    }
+
+    private fun raiseWalls() {
+        val closed = Walls.contour(tracker.edges) != null
+        if (!parkPrefs.getBoolean("walls", false)) parkPrefs.edit().putBoolean("walls", true).apply()
+        if (!gridOnVideo && !gridLoose) {
+            gridOnVideo = true
+            parkPrefs.edit().putBoolean("grid", true).apply()
+        }
+        // піднімаються лише ті, що щойно з'явились або подовшали
+        val news = lassoEdges.filter { e -> risen.none { o -> o.a.floorDistance(e.a) < 0.05 && o.b.floorDistance(e.b) < 0.05 } }
+        if (news.isNotEmpty()) overlay.rise(news, parkPrefs.getInt("wallHigh", 100) / 100.0)
+        risen = lassoEdges.map { it.copy() }
+        applyLines()
+        if (overlay.edit == Edit.LINES) showLinesBar()
+        if (closed && !wasClosed) toast("Кімнату обведено по колу ✅ Підлога заповнилась")
+        wasClosed = closed
+    }
+
     private fun eraseLines() {
         val found = linesNow.count { !it.drawn }
         val items = ArrayList<Pair<String, () -> Unit>>()
         fun erase(drawn: Boolean, others: Boolean) {
+            dropLasso()
             if (drawn) {
                 tracker.edges.clear()
                 fresh = emptyMap()
@@ -1328,7 +1478,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         AlertDialog.Builder(this).setTitle(if (e.upright) "Стерти цей кут?" else String.format(Locale.US, "Стерти цю лінію, %.1f м?", e.length))
             .setPositiveButton("Стерти") { _, _ ->
                 fresh = fresh - e
-                if (!tracker.edges.remove(e)) tracker.hidden += e.copy()
+                if (!tracker.edges.removeAll(arcOf(e).toSet())) tracker.hidden += e.copy()
+                dropLasso()
                 applyLines()
             }.setNegativeButton("Ні", null).show()
     }
@@ -1451,7 +1602,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             return
         }
         val box = panel()
-        var wallHigh = parkPrefs.getInt("wallHigh", 200)
+        var wallHigh = parkPrefs.getInt("wallHigh", 100)
         var window: AlertDialog? = null
         fun button(title: String, action: () -> Unit) = box.addView(MaterialButton(this).apply {
             text = title
@@ -1501,7 +1652,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (mesh != null) button("🧹 Чистка: сміття, стіни, підлога") { openCleaning() }
         button("📏 Розтягнути карту за кутами") { startTour() }
         box.addView(check("🏗️ Рівні стіни з намальованих ліній", parkPrefs.getBoolean("walls", false)) { setWalls(it) })
-        slider(box, "Висота цих стін, см", 30, 300, parkPrefs.getInt("wallHigh", 200), "") { wallHigh = it }
+        slider(box, "Висота цих стін, см", 30, 300, parkPrefs.getInt("wallHigh", 100), "") { wallHigh = it }
         button("📌 Мітка-щуп: " + if (overlay.probe < 0) "нема" else "${overlay.probe}") { chooseProbe() }
         button("💡 Як краще сканувати") { showScanRules() }
         if (mesh != null) {
@@ -1520,7 +1671,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         window = AlertDialog.Builder(this).setTitle("🕸️ Сітка кімнати").setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("Закрити", null).show()
         window?.setOnDismissListener {
-            if (wallHigh != parkPrefs.getInt("wallHigh", 200)) {
+            if (wallHigh != parkPrefs.getInt("wallHigh", 100)) {
                 parkPrefs.edit().putInt("wallHigh", wallHigh).apply()
                 if (parkPrefs.getBoolean("walls", false)) applyLines()
             }
@@ -3318,6 +3469,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     override fun onDestroy() {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
+        ticker.removeCallbacks(growWalls)
         worker.shutdown()
         beeper.close()
         voice.close()
@@ -3464,7 +3616,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 lastFloorMs = now
                 findFloor(s, pose.ty())
             }
-            if (openCvReady && now - lastDetectMs >= DETECT_EVERY_MS && detecting.compareAndSet(false, true)) {
+            if (openCvReady && now - lastDetectMs >= (if (lassoAim != null) 30 else DETECT_EVERY_MS) && detecting.compareAndSet(false, true)) {
                 lastDetectMs = now
                 if (!startDetection(frame, now)) detecting.set(false)
             }
@@ -3654,9 +3806,14 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val toMap = frameOfMap
         worker.execute {
             try {
+                val pose = CameraPose(matrix)
+                lassoAim?.let {
+                    pullLasso(grey, Lens3.of(pose, toMap, f[0].toDouble(), f[1].toDouble(), c[0].toDouble(), c[1].toDouble(), w, h), it)
+                    // поки ведуть ласо, мітки шукаємо рідше: палець не чекає
+                    if (++lassoTurn % 5 != 0) return@execute
+                }
                 val mat = Mat(h, w, CvType.CV_8UC1)
                 mat.put(0, 0, grey)
-                val pose = CameraPose(matrix)
                 val sights = finder.find(mat, f[0].toDouble(), f[1].toDouble(), c[0].toDouble(), c[1].toDouble(), side, pose.up)
                     .filter { it.error < 3 }
                     .map { MarkerFinder.toSight(it, pose, now) }
@@ -3905,6 +4062,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (shot.drawn) overlay.fit = if (orbit == null) shot.fit else Fit()
         if (orbit == null && shot.drawn) overlay.show(tracker, target, visible, shot.eye)
         map.show(tracker, target)
+        if (lassoDown) lassoAim = overlay.lassoAim()
 
         val lines = mutableListOf<String>()
         if (!openCvReady) lines += "Пошук міток не запустився"

@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.opengl.Matrix
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -28,6 +29,10 @@ private const val LINE = 0xFF1E88FF.toInt()
 private const val RED = 0xFFFF3B30.toInt()
 private const val YELLOW = 0xFFFFCC00.toInt()
 private const val MAGENTA = 0xFFFF2BD6.toInt()
+
+/** На скільки приціл ласо вищий за палець, dp, і скільки триває підйом стіни. */
+private const val AIM = 64
+private const val RISE_MS = 600L
 
 /** Що людина зараз малює пальцем. */
 enum class Edit { NONE, LOOP, PARK, ROOM, LINES }
@@ -92,6 +97,81 @@ class RoomOverlay(context: Context) : View(context) {
     /** Що малює палець у режимі ліній: вертикальний кут чи край підлоги. */
     var drawUpright = false
     var onLine: (Edge?) -> Unit = {}
+
+    /** Магнітне ласо: приціл трохи вище за палець, щоб було видно край підлоги. */
+    var lasso = false
+    var onLasso: (Boolean) -> Unit = {}                      // true - палець торкнувся, false - відпустили
+    var lassoTrail: List<Vec> = emptyList()
+    var lassoStrong = false
+    private var lassoSince = 0L
+
+    /** Місце на підлозі під прицілом, як його видно зараз. null - палець відпущено або там не підлога. */
+    fun lassoAim(): Vec? = finger.lastOrNull()?.takeIf { lasso && edit == Edit.LINES }?.let { floorAt(it.first, it.second - AIM * d) }
+
+    /** Стіни, які щойно виросли: від якої миті малюємо підйом. */
+    private var rising: List<Edge> = emptyList()
+    private var risingHigh = 1.0
+    private var risingMs = 0L
+
+    fun rise(all: List<Edge>, high: Double) {
+        rising = all
+        risingHigh = high
+        risingMs = SystemClock.uptimeMillis()
+        invalidate()
+    }
+
+    private fun drawRising(c: Canvas, t: RoomTracker) {
+        if (rising.isEmpty()) return
+        val ms = SystemClock.uptimeMillis() - risingMs
+        if (ms > RISE_MS + 500) {
+            rising = emptyList()
+            return
+        }
+        val k = (ms / RISE_MS.toDouble()).coerceIn(0.0, 1.0).let { 1 - (1 - it) * (1 - it) }
+        fill.color = 0x88B57BFF.toInt()
+        for (e in rising) {
+            val up = Vec(0.0, risingHigh * k, 0.0)
+            val spots = listOf(e.a, e.b, e.b + up, e.a + up).map { project(t.toWorld(fit.of(it))) ?: return@map null }
+            if (spots.any { it == null }) continue
+            path.reset()
+            spots.forEachIndexed { i, s -> if (i == 0) path.moveTo(s!!.first, s.second) else path.lineTo(s!!.first, s.second) }
+            path.close()
+            c.drawPath(path, fill)
+        }
+        postInvalidateOnAnimation()
+    }
+
+    private fun drawLasso(c: Canvas, t: RoomTracker) {
+        if (!lasso || edit != Edit.LINES) return
+        path.reset()
+        var open = false
+        for (p in lassoTrail) {
+            val s = project(t.toWorld(fit.of(p)))
+            if (s == null) open = false
+            else if (open) path.lineTo(s.first, s.second)
+            else {
+                path.moveTo(s.first, s.second)
+                open = true
+            }
+        }
+        stroke.strokeWidth = 4 * d
+        stroke.color = YELLOW
+        c.drawPath(path, stroke)
+        val (x, y) = finger.lastOrNull() ?: return
+        val cy = y - AIM * d
+        stroke.strokeWidth = 2 * d
+        stroke.color = if (lassoStrong) GREEN else WHITE
+        c.drawCircle(x, cy, 16 * d, stroke)
+        c.drawLine(x - 24 * d, cy, x - 8 * d, cy, stroke)
+        c.drawLine(x + 8 * d, cy, x + 24 * d, cy, stroke)
+        c.drawLine(x, cy - 24 * d, x, cy - 8 * d, stroke)
+        c.drawLine(x, cy + 8 * d, x, cy + 24 * d, stroke)
+        // куди магніт притягнув
+        lassoTrail.lastOrNull()?.let { project(t.toWorld(fit.of(it))) }?.let { (u, v) ->
+            fill.color = if (lassoStrong) GREEN else WHITE
+            c.drawCircle(u, v, 5 * d, fill)
+        }
+    }
 
     /** Торкнулись лінії, не малюючи: її можна стерти. */
     var onTouched: (Edge) -> Unit = {}
@@ -282,7 +362,23 @@ class RoomOverlay(context: Context) : View(context) {
                 }
                 MotionEvent.ACTION_CANCEL -> finger.clear()
             }
-            Edit.LINES -> when (event.actionMasked) {
+            Edit.LINES -> if (lasso) when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    finger.clear()
+                    finger += event.x to event.y
+                    finger += event.x to event.y
+                    lassoSince = event.eventTime
+                    onLasso(true)
+                }
+                MotionEvent.ACTION_MOVE -> if (finger.size == 2) finger[1] = event.x to event.y
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (finger.size == 2) {
+                    val (a, b) = finger[0] to finger[1]
+                    finger.clear()
+                    onLasso(false)
+                    val tap = event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - lassoSince < 250 && hypot(a.first - b.first, a.second - b.second) < 10 * d
+                    if (tap) lineAt(b.first, b.second)?.let { onTouched(it) }
+                }
+            } else when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     finger.clear()
                     finger += event.x to event.y
@@ -341,7 +437,11 @@ class RoomOverlay(context: Context) : View(context) {
         if (edit != Edit.ROOM) drawPark(canvas)
         val t = tracker ?: return
         if (eye == null) return
-        if (t.located) drawEdges(canvas, t)
+        if (t.located) {
+            drawRising(canvas, t)
+            drawEdges(canvas, t)
+            drawLasso(canvas, t)
+        }
         if (t.located) drawLoop(canvas, t)
         if (edit == Edit.ROOM) drawRoom(canvas, t)
         for (s in sights.values) {
@@ -388,7 +488,7 @@ class RoomOverlay(context: Context) : View(context) {
             stroke.strokeWidth = wide * d
             c.drawPath(path, stroke)
         }
-        if (edit == Edit.LINES && finger.size == 2) {
+        if (edit == Edit.LINES && finger.size == 2 && !lasso) {
             stroke.color = if (drawUpright) MAGENTA else WHITE
             stroke.strokeWidth = 3 * d
             c.drawLine(finger[0].first, finger[0].second, finger[1].first, finger[1].second, stroke)

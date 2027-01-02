@@ -12,13 +12,17 @@ import kotlin.math.sin
  * Лінія кімнати в координатах карти: край підлоги (лежить на підлозі) або вертикальний кут.
  * inward - горизонтально туди, звідки на неї дивляться: з цього боку підлога, за лінією стіна.
  */
-class Edge(var a: Vec, var b: Vec, val upright: Boolean, var inward: Vec = Vec(0.0, 0.0, 0.0), val drawn: Boolean = true) {
+class Edge(
+    var a: Vec, var b: Vec, val upright: Boolean, var inward: Vec = Vec(0.0, 0.0, 0.0), val drawn: Boolean = true,
+    /** Шматочок дуги: сусідні не зливаємо в одну пряму. */
+    val curve: Boolean = false
+) {
     val length get() = (b - a).length
 
     /** Напрямок краю підлоги на плані. */
     val along: Vec get() = Vec(b.x - a.x, 0.0, b.z - a.z).let { it * (1 / max(1e-9, it.length)) }
 
-    fun copy() = Edge(a, b, upright, inward, drawn)
+    fun copy() = Edge(a, b, upright, inward, drawn, curve)
 }
 
 /** Лінії кімнати: з малюнка людини, з самої сітки, і рівняння квадратиків уздовж них. */
@@ -45,7 +49,7 @@ object Edges {
             return e
         }
         val same = all.firstOrNull { o ->
-            !o.upright && abs(o.along.dot(e.along)) > cos(Math.toRadians(8.0)) && listOf(e.a, e.b).all { p -> abs(side(o, p)) < 0.15 } &&
+            !o.upright && !o.curve && abs(o.along.dot(e.along)) > cos(Math.toRadians(8.0)) && listOf(e.a, e.b).all { p -> abs(side(o, p)) < 0.15 } &&
                 run {
                     val s = listOf(e.a, e.b).map { (it - o.a).dot(o.along) }
                     s.max() > -0.2 && s.min() < flat(o.b - o.a).length + 0.2

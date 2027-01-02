@@ -81,7 +81,7 @@ class MapStore(private val context: Context) {
         }))
         o.put("loop", JSONArray(t.loop.map { put(JSONObject(), it) }))
         o.put("edges", JSONArray(t.edges.map {
-            JSONObject().put("upright", it.upright).put("a", put(JSONObject(), it.a)).put("b", put(JSONObject(), it.b)).put("in", put(JSONObject(), it.inward))
+            JSONObject().put("upright", it.upright).put("a", put(JSONObject(), it.a)).put("b", put(JSONObject(), it.b)).put("in", put(JSONObject(), it.inward)).put("curve", it.curve)
         }))
         o.put("findLines", t.findLines)
         o.put("hidden", JSONArray(t.hidden.map {
@@ -132,7 +132,7 @@ class MapStore(private val context: Context) {
             for (i in 0 until line.length()) t.loop += vec(line.getJSONObject(i))
             val lines = o.optJSONArray("edges") ?: JSONArray()
             for (i in 0 until lines.length()) lines.getJSONObject(i).let { e ->
-                t.edges += Edge(vec(e.getJSONObject("a")), vec(e.getJSONObject("b")), e.getBoolean("upright"), vec(e.getJSONObject("in")))
+                t.edges += Edge(vec(e.getJSONObject("a")), vec(e.getJSONObject("b")), e.getBoolean("upright"), vec(e.getJSONObject("in")), true, e.optBoolean("curve"))
             }
             t.findLines = o.optBoolean("findLines", true)
             val gone = o.optJSONArray("hidden") ?: JSONArray()

@@ -203,6 +203,22 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     @Volatile private var cornerMs = 0L
     @Volatile private var cornerOk = false                   // хоч раз упізнав кут після запуску
     private var cornerGuess: RoomMatch.Place? = null
+    private val looks = LinkedHashMap<String, CornerLook>()  // кути, які бачили щойно: за ними видно розмір кімнати
+    private var toldStretch = false
+
+    /** Покрокове розтягування карти: які кути ще треба показати. */
+    private class Tour(val all: List<String>) {
+        val looks = LinkedHashMap<String, CornerLook>()
+        val shots = HashMap<String, Pair<CornerShot, DoubleArray>>()     // кути, позначені людиною: нове фото
+        val skipped = HashSet<String>()
+        var startMs = 0L
+        var wantMs = 0L                                                  // відколи шукаємо теперішній кут
+        val left get() = all.filter { it !in looks && it !in skipped }
+    }
+    private var tour: Tour? = null
+    @Volatile private var tourLeft: Set<String>? = null                  // для потоку worker; null - не розтягуємо
+    private lateinit var tourPicture: ImageView
+    private var tourShown = ""
 
     // чищення сітки; знімки - щоб можна було повернути
     private val cleaning = AtomicBoolean(false)
@@ -344,11 +360,14 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     /** Карту щойно відкрито: де ми на ній, ще невідомо. Без міток місце знайде сама сітка кімнати. */
     private fun startMap() {
-        val byRoom = store.grid.isFile && store.grid.length() > 0 && parkPrefs.getBoolean("depth", true) || tracker.corners.isNotEmpty()
+        val byRoom = store.grid.isFile && store.grid.length() > 0 && parkPrefs.getBoolean("depth", true) || tracker.corners.isNotEmpty() ||
+            parkPrefs.getBoolean("walls", false) && tracker.edges.any { !it.upright }
         tracker.startSession(byRoom)
         gridLoose = tracker.markers.isEmpty() && !byRoom
         misfit = false
         anchors = emptyList()
+        looks.clear()
+        endTour()
         loadCorners()
     }
 
@@ -397,6 +416,13 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         root.addView(wideView, FrameLayout.LayoutParams(match, match))
         root.addView(overlay, FrameLayout.LayoutParams(match, match))
         root.addView(map)
+        tourPicture = ImageView(this).apply {
+            adjustViewBounds = true
+            visibility = View.GONE
+            setBackgroundColor(0xCC000000.toInt())
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        root.addView(tourPicture, FrameLayout.LayoutParams(dp(92), wrap, Gravity.START or Gravity.TOP).apply { setMargins(dp(6), dp(130), 0, 0) })
         linesButton = icon("✏️", "Лінії") { editLines() }
         root.addView(linesButton, FrameLayout.LayoutParams(dp(64), dp(50), Gravity.END or Gravity.TOP).apply { setMargins(0, dp(100 + 120 + 4), dp(6), 0) })
         val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1151,7 +1177,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val kinds = parkPrefs.getInt("kinds", ALL_KINDS)
         scan.only = if (scanning || kinds == ALL_KINDS) null else Scan.Kind.values().filter { kinds shr it.ordinal and 1 == 1 }.toSet()
         scan.oneWall = !scanning && parkPrefs.getBoolean("oneWall", false)
-        val m = if (scan.empty) null else scan.mesh()
+        scan.wallHigh = if (scanning || !parkPrefs.getBoolean("walls", false)) 0.0 else parkPrefs.getInt("wallHigh", 200) / 100.0
+        val m = if (scan.nothing) null else scan.mesh()
         mesh = m
         if (!scanning) {
             sense.setMap(m?.raw, m?.floorY)
@@ -1242,7 +1269,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             placeMap()
         })
         add(editBar, icon("📸", "Фото кута") { showCorners() })
-        add(editBar, icon("🧹", "Чистка") { openCleaning() })
+        val walls = parkPrefs.getBoolean("walls", false)
+        add(editBar, icon("🏗️", "Стіни", if (walls) ON else OFF) { setWalls(!walls) })
         add(editBar, icon("↩️", "Прибрати") {
             if (tracker.edges.isNotEmpty()) tracker.edges.removeAt(tracker.edges.size - 1)
             applyLines()
@@ -1252,6 +1280,24 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         })
         add(editBar, icon("✅", "Готово", ON) { closeEditor() })
         showBar(true)
+    }
+
+    /** Рівні стіни з намальованих країв підлоги: увімкнути чи вимкнути. Сам скан лишається. */
+    private fun setWalls(on: Boolean) {
+        parkPrefs.edit().putBoolean("walls", on).apply()
+        applyLines()
+        if (overlay.edit == Edit.LINES) showLinesBar()
+        if (on && !gridOnVideo && !gridLoose) {
+            gridOnVideo = true
+            parkPrefs.edit().putBoolean("grid", true).apply()
+            showToggles()
+        }
+        toast(
+            if (!on) "Стіни з ліній вимкнено: сітка знову така, як наскановано"
+            else if (tracker.edges.none { !it.upright }) "Увімкнено. Веди пальцем уздовж краю підлоги, і з лінії виросте рівна стіна"
+            else if (Walls.contour(tracker.edges) != null) "🏗️ Стіни виросли. Кімнату обведено по колу, підлога заповнена ✅"
+            else "🏗️ Стіни виросли. Обведи кімнату по колу, і підлога заповниться сама"
+        )
     }
 
     private fun eraseLines() {
@@ -1295,6 +1341,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             )
             return
         }
+        val closed = Walls.contour(tracker.edges) != null
         val done = Edges.add(tracker.edges, e, mesh?.edges?.filter { !it.drawn } ?: emptyList())
         if (done == null) {
             toast("Надто коротко. Проведи довшу лінію")
@@ -1307,6 +1354,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         applyLines()
         say((if (e.upright) "Вертикальний кут" else String.format(Locale.US, "Край підлоги %.1f м", e.length)) + " записано")
+        if (!closed && parkPrefs.getBoolean("walls", false) && Walls.contour(tracker.edges) != null) toast("Кімнату обведено по колу ✅ Підлога заповнилась")
     }
 
     /** Потік worker: шукає в кадрі лінії кімнати й підсуває до них сітку. */
@@ -1403,6 +1451,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             return
         }
         val box = panel()
+        var wallHigh = parkPrefs.getInt("wallHigh", 200)
         var window: AlertDialog? = null
         fun button(title: String, action: () -> Unit) = box.addView(MaterialButton(this).apply {
             text = title
@@ -1450,6 +1499,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         button("✏️ Лінії: край підлоги й кути") { editLines() }
         button("📸 Фото кутів для прив'язки: ${tracker.corners.size}") { showCorners() }
         if (mesh != null) button("🧹 Чистка: сміття, стіни, підлога") { openCleaning() }
+        button("📏 Розтягнути карту за кутами") { startTour() }
+        box.addView(check("🏗️ Рівні стіни з намальованих ліній", parkPrefs.getBoolean("walls", false)) { setWalls(it) })
+        slider(box, "Висота цих стін, см", 30, 300, parkPrefs.getInt("wallHigh", 200), "") { wallHigh = it }
         button("📌 Мітка-щуп: " + if (overlay.probe < 0) "нема" else "${overlay.probe}") { chooseProbe() }
         button("💡 Як краще сканувати") { showScanRules() }
         if (mesh != null) {
@@ -1467,6 +1519,12 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         window = AlertDialog.Builder(this).setTitle("🕸️ Сітка кімнати").setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("Закрити", null).show()
+        window?.setOnDismissListener {
+            if (wallHigh != parkPrefs.getInt("wallHigh", 200)) {
+                parkPrefs.edit().putInt("wallHigh", wallHigh).apply()
+                if (parkPrefs.getBoolean("walls", false)) applyLines()
+            }
+        }
     }
 
     private fun startScan() {
@@ -1652,7 +1710,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             aimCorner()
             return
         }
-        choose("📸 Фото кутів", listOf("➕ Зняти ще один кут") + tracker.corners.map { "🖼️ ${it.name}, ${if (it.outer) "зовнішній" else "внутрішній"}" }) { i -> if (i == 0) aimCorner() else openCorner(tracker.corners[i - 1]) }
+        choose("📸 Фото кутів", listOf("➕ Зняти ще один кут", "📏 Розтягнути карту за кутами") + tracker.corners.map { "🖼️ ${it.name}, ${if (it.outer) "зовнішній" else "внутрішній"}" }) { i ->
+            if (i == 0) aimCorner() else if (i == 1) startTour() else openCorner(tracker.corners[i - 2])
+        }
     }
 
     private fun aimCorner() {
@@ -1749,7 +1809,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     /** Де поставити лінії спершу: на кут, який уже є на карті, або посередині. */
     private fun firstMarks(shot: CornerShot, flip: Flip): DoubleArray {
-        val seat = tracker.frame.let { shot.seat.moved(it.yaw, it.shift) }
+        val seat = tracker.frame.let { shot.seat.moved(it.yaw, it.shift, it.scale) }
         val floor = tracker.floorY ?: tracker.frame.toMap(Vec(0.0, shot.floor, 0.0)).y
         fun inside(p: Pair<Double, Double>) = p.first in 20.0..shot.glass.w - 20.0 && p.second in 20.0..shot.glass.h - 20.0
         val found = CornerPhoto.crossings(linesNow).mapNotNull { (c, a, b) ->
@@ -1782,7 +1842,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         window.show()
     }
 
-    private fun markCorner(shot: CornerShot) {
+    private fun markCorner(shot: CornerShot, save: (CornerShot, DoubleArray, android.app.Dialog) -> Unit = ::saveCorner, again: () -> Unit = ::aimCorner) {
         val flip = Flip(shot.glass.w, shot.glass.h, shot.degrees)
         val picture = try {
             Photos.bitmap(shot.raw)
@@ -1796,12 +1856,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         cornerWindow(
             view, "Жовту точку постав у кут на підлозі. Рожеву веди вгору по куту, білі - уздовж країв підлоги. Ріг шафи чи виступ стіни - торкнись 🔀",
-            listOf("✅ Записати" to { w -> saveCorner(shot, view.marks.copyOf(), w) }, "🔀 Вид кута" to { _ -> view.turnOver() }, "🔄 Перезняти" to { w ->
+            listOf("✅ Записати" to { w -> save(shot, view.marks.copyOf(), w) }, "🔀 Вид кута" to { _ -> view.turnOver() }, "🔄 Перезняти" to { w ->
                 w.dismiss()
-                aimCorner()
+                again()
             }, "✖️ Скасувати" to { w -> w.dismiss() })
         )
     }
+
+    /** Розмічене фото на карті, яка лежить у світі ARCore як f. */
+    private fun photoOf(name: String, file: String, shot: CornerShot, m: CornerPhoto.Companion.Marked, marks: DoubleArray, f: MapFrame, floor: Double): CornerPhoto {
+        val at = f.toMap(m.corner).let { Vec(it.x, floor, it.z) }
+        val seat = shot.seat.moved(f.yaw, f.shift, f.scale).let { s -> Seat(Vec(s.eye.x, floor + (shot.seat.eye.y - shot.floor) * f.scale, s.eye.z), s.right, s.down, s.ahead) }
+        return CornerPhoto(name, file, shot.degrees, shot.glass, seat, marks, at, f.turn(m.left), f.turn(m.right), shot.deep?.scaled(f.scale))
+    }
+
+    private fun cornerFile(name: String) = MapStore.safe(name).replace(' ', '_') + "_" + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date()) + ".jpg"
 
     private fun saveCorner(shot: CornerShot, marks: DoubleArray, window: android.app.Dialog) {
         val m = CornerPhoto.read(shot.seat, shot.glass, marks, shot.floor)
@@ -1816,11 +1885,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         // спершу перевіряємо фото: якщо воно не годиться, на карті нічого не міняємо
         fun keep(turn: Double, shift: Vec, then: () -> Unit) {
             window.dismiss()
-            val file = MapStore.safe(name).replace(' ', '_') + "_" + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date()) + ".jpg"
+            val file = cornerFile(name)
             val floor = tracker.floorY ?: c.y
-            val at = (m.corner.turned(turn) + shift).let { Vec(it.x, floor, it.z) }
-            val seat = shot.seat.moved(turn, shift).let { s -> Seat(Vec(s.eye.x, floor + shot.seat.eye.y - shot.floor, s.eye.z), s.right, s.down, s.ahead) }
-            val photo = CornerPhoto(name, file, shot.degrees, shot.glass, seat, marks, at, m.left.turned(turn), m.right.turned(turn), shot.deep)
+            val photo = photoOf(name, file, shot, m, marks, MapFrame(turn, shift, f.scale), floor)
             worker.execute {
                 val good = try {
                     store.writeFile(file) { Photos.save(shot.raw, it) }
@@ -1869,7 +1936,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         fun moveMap() {
             val turn = f.yaw + known.turn
-            val e = m.corner.turned(turn)
+            val e = (m.corner * f.scale).turned(turn)
             val now = SystemClock.elapsedRealtime()
             val shift = Vec(known.corner.x - e.x, f.shift.y, known.corner.z - e.z)
             keep(turn, shift) {
@@ -1926,16 +1993,294 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }, "✅ Готово" to { w -> w.dismiss() }))
     }
 
+    /**
+     * Бачили два й більше кутів за кілька хвилин: звідси видно, у скільки разів ARCore цього разу міряє
+     * інакше, ніж коли записували карту. Підганяємо масштаб, щоб далекі кути теж стали на місце.
+     */
+    private fun tuneScale(now: Long) {
+        looks.values.removeAll { now - it.ms > 180_000 }
+        if (looks.size < 2 || scanning) return
+        val list = looks.values.toList()
+        val k = Stretch.scale(list)
+        if (k == null) {
+            if (!toldStretch && Stretch.problem(list).let { it != null && !it.contains("близько") }) {
+                toldStretch = true
+                toast("Карта помітно відрізняється від кімнати. Виправ: 🕸️ → 📏 Розтягнути карту")
+            }
+            return
+        }
+        if (abs(k - tracker.scale) < 0.004) return
+        val before = tracker.scale
+        tracker.rescale(k)
+        rememberFrame()
+        if (abs(k - before) > 0.01) say(String.format(Locale.US, "📏 Підігнав розмір карти за кутами: на %.1f%%", abs(1 / k - 1 / before) * 100))
+    }
+
+    // ==================== Розтягуємо карту за кутами ====================
+
+    private fun startTour() {
+        if (pilot.active) return
+        if (lens != null) {
+            toast("Потрібна стандартна камера. Перемкни 📷")
+            return
+        }
+        if (scanning) {
+            toast("Спершу закінчи сканування: ✅")
+            return
+        }
+        if (tracker.corners.size < 2) {
+            AlertDialog.Builder(this).setTitle("📏 Розтягнути карту")
+                .setMessage("Для цього треба щонайменше два фото кутів, знятих у різних місцях кімнати. Зараз їх ${tracker.corners.size}.")
+                .setPositiveButton("📸 Зняти кут") { _, _ -> aimCorner() }.setNegativeButton("Закрити", null).show()
+            return
+        }
+        closeEditor()
+        val t = Tour(tracker.corners.map { it.name })
+        t.wantMs = SystemClock.elapsedRealtime()
+        tour = t
+        tourLeft = t.left.toSet()
+        cornerMs = 0
+        showTourBar()
+        voice.say("Покажи мені кути кімнати, один за одним.")
+    }
+
+    private fun endTour() {
+        tour = null
+        tourLeft = null
+        tourShown = ""
+        if (::tourPicture.isInitialized) tourPicture.visibility = View.GONE
+    }
+
+    private fun showTourBar() {
+        val t = tour ?: return
+        editBar.removeAllViews()
+        add(editBar, icon("📸", "Позначу сам") { tourShot() })
+        add(editBar, icon("⏭️", "Пропустити") { tourNext()?.let { c -> skipCorner(c.name) } })
+        if (t.looks.size >= 2) add(editBar, icon("✅", "Розтягнути", ON) { finishTour() })
+        add(editBar, icon("✖️", "Скасувати") {
+            endTour()
+            closeEditor()
+        })
+        showBar(true)
+    }
+
+    /** Який кут показати далі: найближчий із тих, що лишились. */
+    private fun tourNext(): CornerPhoto? = tour?.left?.mapNotNull { n -> tracker.corners.firstOrNull { it.name == n } }?.minByOrNull { it.corner.floorDistance(tracker.position) }
+
+    private fun tourText(now: Long): String {
+        val t = tour ?: return ""
+        val done = t.all.joinToString(" ") { n -> if (n in t.looks) "✅" else if (n in t.skipped) "⏭️" else "▫️" }
+        val c = tourNext() ?: return "📏 $done Рахую..."
+        if (tourShown != c.name) showTourPicture(c)
+        val g = tracker.guideTo(c.corner)
+        val where = if (tracker.located) String.format(Locale.US, ": %.1f м, %s", g.distance, turnText(g.turn)) else ""
+        val time = if (t.startMs == 0L) "" else " · ${(now - t.startMs) / 1000} с"
+        return "📏 $done$time\n👉 Покажи ${c.name}$where" + when {
+            tracker.located && g.distance > 3.5 -> "\nПідійди ближче, на 1,5-3 м"
+            now - t.wantMs > 15_000 -> "\nНе впізнаю? Стань там, звідки знімав, або торкнись 📸 і познач лінії сам"
+            else -> ""
+        }
+    }
+
+    /** Маленьке фото кута, який треба показати. */
+    private fun showTourPicture(c: CornerPhoto) {
+        tourShown = c.name
+        tourPicture.visibility = View.GONE
+        worker.execute {
+            val b = try {
+                store.find(c.photo)?.read()?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 4 }) }
+                    ?.let { b -> if (c.degrees == 0) b else Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(c.degrees.toFloat()) }, true) }
+            } catch (_: Exception) {
+                null
+            }
+            runOnUiThread {
+                if (b != null && tour != null && tourShown == c.name && !isDestroyed) {
+                    tourPicture.setImageBitmap(b)
+                    tourPicture.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun tourShot() {
+        val c = tourNext() ?: return
+        if (floorWorldY.isNaN()) {
+            toast("Ще не бачу підлоги. Поводь камерою по підлозі")
+            return
+        }
+        cornerBest = null
+        cornerShots = 0
+        toast("Знімаю ${c.name}, не рухай...")
+        cornerWanted = { shot -> markCorner(shot, { s, marks, w -> tourMarked(c, s, marks, w) }, { tourShot() }) }
+    }
+
+    private fun tourMarked(c: CornerPhoto, shot: CornerShot, marks: DoubleArray, window: android.app.Dialog) {
+        val m = CornerPhoto.read(shot.seat, shot.glass, marks, shot.floor)
+        if (m.error != null) {
+            toast(m.error)
+            return
+        }
+        // поворот світу на карту за самими стінами цього кута
+        val a = wrapAngle(c.left.azimuth - m.left.azimuth)
+        val b = wrapAngle(c.right.azimuth - m.right.azimuth)
+        if (abs(wrapAngle(a - b)) > 0.25 || CornerPhoto.isOuter(shot.seat.eye, m.corner, m.left, m.right) != c.outer) {
+            toast("Це не схоже на ${c.name}. Звір із маленьким фото ліворуч")
+            return
+        }
+        window.dismiss()
+        val t = tour ?: return
+        val turn = wrapAngle(a + wrapAngle(b - a) / 2)
+        // кут позначено пальцем: напрямок стін грубіший, тож поворот беремо з карти, якщо вона вже стоїть
+        val spin = if (tracker.located && abs(wrapAngle(turn - tracker.frame.yaw)) < 0.3) tracker.frame.yaw else turn
+        t.shots[c.name] = shot to marks
+        tourSeen(CornerLook(c.name, c.corner, shot.seat.eye, c.corner, spin, SystemClock.elapsedRealtime(), m.corner))
+    }
+
+    private fun skipCorner(name: String) {
+        val t = tour ?: return
+        t.skipped += name
+        nextCorner("Пропустив $name.")
+    }
+
+    private fun tourSeen(l: CornerLook) {
+        val t = tour ?: return
+        if (l.name in t.looks) return
+        if (t.startMs == 0L) t.startMs = l.ms
+        t.looks[l.name] = l
+        nextCorner("✅ ${l.name} є.")
+    }
+
+    private fun nextCorner(done: String) {
+        val t = tour ?: return
+        t.wantMs = SystemClock.elapsedRealtime()
+        tourLeft = t.left.toSet()
+        val next = tourNext()
+        if (next != null) {
+            toast("$done Тепер покажи ${next.name}")
+            voice.say("${done.removePrefix("✅ ")} Тепер покажи ${next.name}.")
+            showTourBar()
+        } else if (t.looks.size >= 2) finishTour()
+        else {
+            toast("Замало кутів: треба щонайменше два")
+            endTour()
+            closeEditor()
+        }
+    }
+
+    private fun finishTour() {
+        val t = tour ?: return
+        val list = t.looks.values.toList()
+        val s = Stretch.of(list, tracker.floorY ?: 0.0)
+        if (s == null) {
+            val why = Stretch.problem(list) ?: "Не вийшло"
+            val close = why.contains("близько") && t.left.isNotEmpty()
+            AlertDialog.Builder(this).setTitle("Карту не чіпав").setMessage(why).setPositiveButton("Добре") { _, _ ->
+                if (!close) {
+                    endTour()
+                    closeEditor()
+                }
+            }.show()
+            return
+        }
+        // щоб можна було повернути
+        val oldText = store.copy(tracker)
+        val oldFrame = tracker.frame
+        val oldGrid = java.util.concurrent.atomic.AtomicReference<ByteArray>()
+        val shots = HashMap(t.shots)
+        endTour()
+        closeEditor()
+        tracker.stretch(s)
+        // кути, позначені пальцем, дістають свіже фото: старе вже не впізнавалось
+        val news = ArrayList<Pair<CornerPhoto, CornerShot>>()
+        for ((name, v) in shots) {
+            val (shot, marks) = v
+            val m = CornerPhoto.read(shot.seat, shot.glass, marks, shot.floor)
+            val i = tracker.corners.indexOfFirst { it.name == name }
+            if (m.error != null || i < 0) continue
+            val photo = photoOf(name, cornerFile(name), shot, m, marks, tracker.frame, tracker.floorY ?: 0.0)
+            news += photo to shot
+        }
+        rememberFrame()
+        looks.clear()
+        val all = tracker.corners.toList()
+        val shape = shapeOf()
+        worker.execute {
+            if (!scan.empty) oldGrid.set(java.io.ByteArrayOutputStream().also { scan.write(it) }.toByteArray())
+            before.clear()
+            if (!scan.empty) scan.stretch(s)
+            shape()
+            corners.renew(all, s.grow)
+            for ((photo, shot) in news) try {
+                store.writeFile(photo.photo) { Photos.save(shot.raw, it) }
+                val grey = Photos.grey(shot.raw)
+                if (corners.add(photo, grey)) runOnUiThread {
+                    val i = tracker.corners.indexOfFirst { it.name == photo.name }
+                    if (i >= 0) tracker.corners[i] = photo
+                    store.save(tracker)
+                }
+                grey.release()
+            } catch (_: Exception) {
+                // лишиться старе фото
+            }
+            watch.reset()
+            fitWanted = Fit()
+            sense.reset()
+            publishMesh()
+        }
+        store.save(tracker)
+        keepGrid()
+        val percent = (s.grow - 1) * 100
+        val text = String.format(
+            Locale.US, "Карта %s ✅\n%s на %.1f%%, найбільша похибка була %.0f см",
+            if (percent >= 0) "розтягнулася" else "стиснулася", if (percent >= 0) "Більша" else "Менша", abs(percent), s.worst * 100
+        )
+        notice = text
+        noticeUntil = SystemClock.elapsedRealtime() + 60_000
+        voice.say(if (percent >= 0) "Карта розтягнулася." else "Карта стиснулася.")
+        editBar.removeAllViews()
+        add(editBar, icon("✅", "Зберегти", ON) {
+            noticeUntil = 0
+            closeEditor()
+            if (store.name.isNotEmpty()) writeMap(store.name) else toast("Збережено. Щоб була у файлі: 🗺️ → зберегти карту")
+        })
+        add(editBar, icon("↩️", "Як було") {
+            noticeUntil = 0
+            closeEditor()
+            target = null
+            store.restore(oldText, tracker)
+            tracker.putBack(oldFrame)
+            rememberFrame()
+            val back = shapeOf()
+            loadCorners()
+            worker.execute {
+                scan.clear()
+                oldGrid.get()?.let { scan.read(it.inputStream()) }
+                back()
+                watch.reset()
+                sense.reset()
+                publishMesh()
+            }
+            keepGrid()
+            toast("Повернув карту, як була")
+        })
+        showBar(true)
+    }
+
     /** Кут упізнано: карта стає за ним. */
-    private fun onCorner(s: CornerFinder.Seen, now: Long) {
+    private fun onCorner(s: CornerFinder.Seen, seat: Seat, now: Long) {
         if (s.corner !in tracker.corners) return
+        val look = CornerLook(s.corner.name, s.corner.corner, seat.eye, s.fix.eye, s.fix.turn, now)
+        if (tour != null) {
+            if (s.fix.eye.floorDistance(s.corner.corner) < 4.5) tourSeen(look)
+            return
+        }
         val first = !tracker.located
         val (far, angle) = tracker.gap(s.place)
         val big = !first && (far > 0.35 || angle > 0.2)
         if (big) {
             // карта сильно не там: перепитуємо другим кадром
             val g = cornerGuess
-            val eye = tracker.toWorld(tracker.position)
+            val eye = tracker.toWorld(tracker.position) * tracker.scale
             cornerGuess = s.place
             if (g == null || (g.of(eye) - s.place.of(eye)).length > 0.2 || abs(wrapAngle(g.turn - s.place.turn)) > 0.1) {
                 cornerOk = false
@@ -1960,6 +2305,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             say(if (first) "Впізнав ${s.corner.name}. Знаю, де я" else String.format(Locale.US, "Виправив місце за фото: %.1f м, %.0f°", far, Math.toDegrees(angle)))
         }
         if (moved.isNotEmpty()) store.save(tracker)
+        looks[look.name] = look
+        tuneScale(now)
     }
 
     // ==================== Чищення сітки ====================
@@ -2928,6 +3275,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         running = true
         displayChanged = true
+        looks.clear()
+        if (tour != null) {
+            endTour()
+            closeEditor()
+        }
         tracker.forgetSights()
         tracker.doubt()                                      // поки екран був закритий, телефон могли перенести
         anchors = emptyList()
@@ -3324,17 +3676,19 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     /** Потік worker: чи є в кадрі кут, який ми знаємо з фото. Раз на 10 секунд, а доки не прив'язались - частіше. */
     private fun lookForCorner(grey: Mat, g: Glass, pose: CameraPose, map: MapFrame, now: Long) {
-        if (corners.ready == 0 || now - cornerMs < if (cornerOk && locatedNow && !misfit) 10_000 else 2_500) return
+        val left = tourLeft
+        if (corners.ready == 0 || now - cornerMs < if (left != null) 600 else if (cornerOk && locatedNow && !misfit) 10_000 else 2_500) return
         val seat = Seat.of(pose)
         val known = locatedNow && !misfit
         val eye = map.toMap(seat.eye)
         val ahead = map.turn(seat.ahead)
-        val seen = corners.find(grey, g, seat, if (floorWorldY.isNaN()) Double.NaN else seat.eye.y - floorWorldY) { c ->
+        val high = if (floorWorldY.isNaN()) Double.NaN else (seat.eye.y - floorWorldY) * map.scale
+        val seen = corners.find(grey, g, seat, high, map, known) { c ->
             val d = c.corner + Vec(0.0, 0.6, 0.0) - eye
-            !known || d.length < CornerPhoto.FAR && d.dot(ahead) > d.length * 0.55
+            (left == null || c.name in left) && (!known || d.length < CornerPhoto.FAR && d.dot(ahead) > d.length * 0.55)
         }
         cornerMs = now
-        if (seen != null) runOnUiThread { if (!isFinishing) onCorner(seen, now) }
+        if (seen != null) runOnUiThread { if (!isFinishing) onCorner(seen, seat, now) }
     }
 
     /** Карта глибини ARCore: скільки метрів до кожної точки кадру. */
@@ -3501,6 +3855,16 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (!lostSince) {
             lostSince = true
             tracker.doubt()
+            looks.clear()                                    // ARCore загубився: старі місця вже не про цей світ
+            tour?.let { t ->
+                if (t.looks.isNotEmpty()) {
+                    t.looks.clear()
+                    t.shots.clear()
+                    t.startMs = 0
+                    tourLeft = t.left.toSet()
+                    toast("Камера загубила кімнату. Покажи кути спочатку, водь повільніше")
+                }
+            }
             worker.execute { sense.reset() }
         }
         status.text = (if (now < noticeUntil) "$notice\n" else "") + lostText(why)
@@ -3548,6 +3912,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         alarms.current?.let { lines += "⚠️ ${it.beeps} пік: ${it.text}" }
         if (Board.notice.isNotEmpty() && !Board.motors) lines += Board.notice
         lines += when {
+            tour != null -> tourText(now)
             now < noticeUntil && notice.isNotEmpty() -> notice
             !tracker.located && sense.ready && visible.isEmpty() -> "🔎 Впізнаю кімнату: повільно поводь камерою по стінах і меблях"
             !tracker.located && tracker.corners.isNotEmpty() && visible.isEmpty() -> "🔎 Наведи камеру на кут, який ти знімав"

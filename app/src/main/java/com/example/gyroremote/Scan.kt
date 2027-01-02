@@ -22,8 +22,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Як координати ARCore лягають на карту: копія для інших потоків. */
-class MapFrame(val yaw: Double, val shift: Vec) {
-    fun toMap(world: Vec) = world.turned(yaw) + shift
+class MapFrame(val yaw: Double, val shift: Vec, val scale: Double = 1.0) {
+    fun toMap(world: Vec) = (world * scale).turned(yaw) + shift
     fun turn(direction: Vec) = direction.turned(yaw)
 }
 
@@ -251,6 +251,14 @@ class Scan(size: Double = 0.05) {
     var findLines = true
     var hidden = listOf<Edge>()
 
+    /** Висота рівних стін, які виростають із намальованих ліній; 0 - не ростуть. */
+    var wallHigh = 0.0
+
+    /** Показувати нема чого: ні скану, ні стін із ліній. */
+    val nothing get() = empty && (wallHigh <= 0 || drawn.none { it.drawn && !it.upright })
+
+    private fun built(t: Tiles, floor: Double) = if (wallHigh <= 0) t else Walls.grow(t, drawn, size, floor, wallHigh, turn)
+
     /** Які види показувати; null - усі. */
     var only: Set<Kind>? = null
 
@@ -326,7 +334,7 @@ class Scan(size: Double = 0.05) {
         val f = map.turn(pose.direction(Vec(0.0, 0.0, 1.0))).turned(turn)
         val t = map.toMap(pose.point(Vec(0.0, 0.0, 0.0))).turned(turn)
         fun range(i: Int): Double =
-            if (confidence != null && (confidence[i].toInt() and 0xFF) < SURE) 0.0 else (depth[i].toInt() and 0xFFFF) / 1000.0
+            if (confidence != null && (confidence[i].toInt() and 0xFF) < SURE) 0.0 else (depth[i].toInt() and 0xFFFF) / 1000.0 * map.scale
 
         val step = if (size < 0.08) 1 else 2
         for (v in 2 until h - 2 step step) for (u in 2 until w - 2 step step) {
@@ -463,6 +471,67 @@ class Scan(size: Double = 0.05) {
         if (abs(off) < Math.toRadians(1.0)) return
         turn -= off
         rebuild(size) { it.turned(-off) }
+    }
+
+    /** Розтягує весь скан разом із картою. Щілини, які від цього виникають, закриває сусідами. */
+    fun stretch(s: Stretch) {
+        fun move(v: Vec) = s.of(v.turned(-turn)).turned(turn)
+        fun back(v: Vec) = s.back(v.turned(-turn)).turned(turn)
+        val live = patches().map { Dots.Patch(it.round, s.of(it.at), it.normal) }
+        kept.clear()
+        dots.clear()
+        kept += live
+        faces.replaceAll { Face(it.upright, it.normal, it.edge.map { e -> s.of(e) }) }
+        probes.replaceAll { Probe(s.of(it.at), it.normal) }
+        cells = stretched(cells, ::move, ::back)
+        guess = stretched(guess, ::move, ::back)
+        linesChanged = true
+    }
+
+    private fun stretched(old: Store, move: (Vec) -> Vec, back: (Vec) -> Vec): Store {
+        val new = Store()
+        fun at(i: Int) = Vec(old.at[i * 3].toDouble(), old.at[i * 3 + 1].toDouble(), old.at[i * 3 + 2].toDouble())
+        fun add(i: Int, p: Vec) {
+            val j = new.open(keyOf(p.x, p.y, p.z))
+            if (j < 0) return
+            val a = new.hits[j]
+            val b = old.hits[i]
+            val k = if (a + b == 0) 1f else b.toFloat() / (a + b)
+            val q = floatArrayOf(p.x.toFloat(), p.y.toFloat(), p.z.toFloat())
+            val empty = new.last[j] == -1
+            for (c in 0..2) {
+                new.at[j * 3 + c] = if (empty) q[c] else new.at[j * 3 + c] + (q[c] - new.at[j * 3 + c]) * k
+                new.dir[j * 3 + c] = if (empty) old.dir[i * 3 + c] else new.dir[j * 3 + c] + (old.dir[i * 3 + c] - new.dir[j * 3 + c]) * k
+            }
+            new.hits[j] = a + b
+            new.frames[j] = max(new.frames[j], old.frames[i])
+            new.free[j] = if (empty) old.free[i] else min(new.free[j], old.free[i])
+            new.last[j] = 0
+        }
+        for (i in 0 until old.n) add(i, move(at(i)))
+        // порожній кубик поруч, на місці якого раніше щось було, - щілина від розтягування
+        for (i in 0 until old.n) {
+            val p = move(at(i))
+            val d = Vec(old.dir[i * 3].toDouble(), old.dir[i * 3 + 1].toDouble(), old.dir[i * 3 + 2].toDouble())
+            val n = if (abs(d.y) >= abs(d.x) && abs(d.y) >= abs(d.z)) 1 else if (abs(d.x) >= abs(d.z)) 0 else 2
+            val c = intArrayOf(index(p.x), index(p.y), index(p.z))
+            for (a in -1..1) for (b in -1..1) {
+                if (a == 0 && b == 0) continue
+                val q = c.copyOf()
+                q[(n + 1) % 3] += a
+                q[(n + 2) % 3] += b
+                val k = key(q[0], q[1], q[2])
+                if ((-1..1).any { new.find(k + STEP[n] * it) >= 0 }) continue
+                val mid = DoubleArray(3) { (q[it] + 0.5) * size }
+                mid[n] = if (n == 0) p.x else if (n == 1) p.y else p.z
+                val to = Vec(mid[0], mid[1], mid[2])
+                val from = back(to)
+                val w = keyOf(from.x, from.y, from.z)
+                val o = intArrayOf(0, -1, 1).map { old.find(w + STEP[n] * it) }.firstOrNull { it >= 0 } ?: continue
+                add(o, to)
+            }
+        }
+        return new
     }
 
     /** Перекладає кубики в нові: після повороту або іншого розміру. */
@@ -1198,10 +1267,11 @@ class Scan(size: Double = 0.05) {
     fun mesh(): Mesh {
         val raw = tiles()
         val floor = floorY ?: drawn.firstOrNull { !it.upright }?.a?.y ?: return mesh(chosen(raw), drawn, raw)
+        val whole = built(raw, floor)
         val found = if (floorY == null || !findLines) emptyList() else Edges.fromTiles(raw, size, floor, turn).filter { f -> hidden.none { Edges.same(it, f) } }
         val edges = Edges.together(drawn, found)
         val level = Edges.floor(Edges.align(raw, edges, share, size, floor), edges, floorShare, size, floor, turn)
-        return mesh(chosen(level), edges, raw)
+        return mesh(chosen(built(level, floor)), edges, whole, floor)
     }
 
     /** Лишає вибрані види. Сам скан не міняється: їх завжди можна повернути. */
@@ -1222,8 +1292,8 @@ class Scan(size: Double = 0.05) {
 
     /** Для периметра: сховані похиле й нерівне - це похибки, а сховані меблі однаково стоять на дорозі. */
     fun obstacles(): Tiles {
-        val keep = only ?: return tiles()
-        val all = tiles()
+        val all = tiles().let { t -> (floorY ?: drawn.firstOrNull { !it.upright }?.a?.y)?.let { built(t, it) } ?: t }
+        val keep = only ?: return all
         val out = Tiles()
         for (i in 0 until all.n) {
             val k = all.kindOf(i)
@@ -1289,7 +1359,7 @@ class Scan(size: Double = 0.05) {
         return n to small.size - n
     }
 
-    fun mesh(t: Tiles, edges: List<Edge> = emptyList(), raw: Tiles = t): Mesh {
+    fun mesh(t: Tiles, edges: List<Edge> = emptyList(), raw: Tiles = t, floor: Double? = floorY): Mesh {
         val data = ByteBuffer.allocateDirect(max(1, t.n) * 6 * 20).order(ByteOrder.nativeOrder())
         val areas = DoubleArray(KINDS.size)
         val low = doubleArrayOf(1e9, 1e9, 1e9)
@@ -1327,7 +1397,7 @@ class Scan(size: Double = 0.05) {
         }
         val a = Vec(low[0], low[1], low[2])
         val b = Vec(high[0], high[1], high[2])
-        return Mesh(data, t.n * 6, (a + b) * 0.5, (b - a).length / 2, areas, edges, floorY, plan(t), raw)
+        return Mesh(data, t.n * 6, (a + b) * 0.5, (b - a).length / 2, areas, edges, floor, plan(t), raw)
     }
 
     /** Усі виміри текстом: щоб надіслати на перевірку й точніше підібрати межі видів. */

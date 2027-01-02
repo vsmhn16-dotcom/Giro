@@ -12,7 +12,7 @@ class RoomSense {
     /** place - де ми насправді; null - поправляти нема чого. misfit - побачене не схоже на карту. */
     class Say(val place: RoomMatch.Place?, val score: Double, val misfit: Boolean)
 
-    private val still = MapFrame(0.0, Vec(0.0, 0.0, 0.0))
+    private var still = MapFrame(0.0, Vec(0.0, 0.0, 0.0))    // лише масштаб: як карта цього разу
     private val live = Scan(0.10)                            // остання хвилина, у координатах ARCore
     private var match: RoomMatch? = null
     private var shots = 0
@@ -55,7 +55,12 @@ class RoomSense {
         floor: Double, now: MapFrame?, anchors: List<Pair<Vec, Vec>>, ms: Long
     ): Say? {
         val m = match ?: return null
-        val here = pose.point(Vec(0.0, 0.0, 0.0))
+        val k = now?.scale ?: 1.0
+        if (abs(k - still.scale) > 0.002) {
+            reset()
+            still = MapFrame(0.0, Vec(0.0, 0.0, 0.0), k)
+        }
+        val here = pose.point(Vec(0.0, 0.0, 0.0)) * k
         if (!movedEnough(eye, here, turn, facing)) return null
         eye = here
         turn = facing
@@ -69,7 +74,7 @@ class RoomSense {
         all++
         if (shots < FIRST || shots - checked < EVERY) return null
         checked = shots
-        val v = RoomMatch.View.of(live.tiles(), floor, here)
+        val v = RoomMatch.View.of(live.tiles(), floor * k, here)
         if (v.n < 40) return null
         var score = 0.0
         if (now != null) {
@@ -86,7 +91,7 @@ class RoomSense {
         }
         if (ms - searchMs >= SEARCH_MS) {
             searchMs = ms
-            val byMarker = if (anchors.isEmpty()) null else m.find(v, anchors)
+            val byMarker = if (anchors.isEmpty()) null else m.find(v, anchors.map { (a, b) -> a to b * k })
             val p = byMarker ?: m.find(v, emptyList())
             if (p != null && p.score > score + 0.15 && v.corner > 0.05) {
                 val g = guess

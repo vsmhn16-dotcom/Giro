@@ -21,7 +21,7 @@ class Seat(val eye: Vec, val right: Vec, val down: Vec, val ahead: Vec) {
     }
 
     /** Та сама камера на карті, якщо світ лягає на карту поворотом turn і зсувом. */
-    fun moved(turn: Double, shift: Vec) = Seat(eye.turned(turn) + shift, right.turned(turn), down.turned(turn), ahead.turned(turn))
+    fun moved(turn: Double, shift: Vec, scale: Double = 1.0) = Seat((eye * scale).turned(turn) + shift, right.turned(turn), down.turned(turn), ahead.turned(turn))
 
     companion object {
         fun of(p: CameraPose) = Seat(

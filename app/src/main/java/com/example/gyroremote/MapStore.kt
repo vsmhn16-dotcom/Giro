@@ -54,6 +54,14 @@ class MapStore(private val context: Context) {
         changed = true
     }
 
+    /** Уся карта одним текстом і назад: щоб можна було скасувати. */
+    fun copy(t: RoomTracker) = text(t)
+
+    fun restore(text: String, t: RoomTracker) {
+        parse(text, t)
+        save(t)
+    }
+
     private fun keep(t: RoomTracker) {
         // спершу поруч, потім заміна: якщо телефон вимкнеться посеред запису, стара карта вціліє
         val part = File(file.parentFile, "room.part")

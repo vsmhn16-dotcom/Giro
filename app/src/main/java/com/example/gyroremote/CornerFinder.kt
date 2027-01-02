@@ -9,6 +9,7 @@ import org.opencv.features2d.BFMatcher
 import org.opencv.features2d.SIFT
 import org.opencv.imgproc.Imgproc
 import java.util.Random
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -21,7 +22,8 @@ class CornerFinder {
     /** place - world -> карта; eye - де камера на карті. */
     class Seen(val corner: CornerPhoto, val fix: PhotoFix.Found, val place: RoomMatch.Place)
 
-    private val sift by lazy { SIFT.create(1200) }
+    // поріг нижчий за звичний: на світлих стінах і дверях деталі бліді
+    private val sift by lazy { SIFT.create(1500, 3, 0.02, 10.0, 1.6) }
     private val all = ArrayList<Known>()
     private val rnd = Random(1)
 
@@ -68,11 +70,22 @@ class CornerFinder {
         ready = all.size
     }
 
+    /** Карту розтягнули: ті самі фото, але деталі на них тепер на нових місцях. */
+    fun renew(news: List<CornerPhoto>, grow: Double) {
+        for (i in all.indices) {
+            val old = all[i]
+            val c = news.firstOrNull { it.name == old.corner.name } ?: continue
+            all[i] = Known(c, old.about, old.places.map { c.corner + (it - old.corner.corner) * grow })
+        }
+    }
+
     /**
+     * map - як світ лежить на карті зараз (масштаб потрібен завжди); sure - цьому місцю можна вірити: тоді,
+     * щоб упізнати кут там, де він і має бути, досить менше деталей.
      * grey - кадр камери, seat - де вона у світі ARCore, high - висота камери над підлогою (NaN - невідома).
      * want - які кути варто перевіряти.
      */
-    fun find(grey: Mat, g: Glass, seat: Seat, high: Double, want: (CornerPhoto) -> Boolean): Seen? {
+    fun find(grey: Mat, g: Glass, seat: Seat, high: Double, map: MapFrame, sure: Boolean, want: (CornerPhoto) -> Boolean): Seen? {
         val list = all.filter { want(it.corner) }
         if (list.isEmpty()) return null
         val d = details(grey)
@@ -92,11 +105,12 @@ class CornerFinder {
                 points += k.places[m[0].trainIdx]
             }
             val f = PhotoFix.solve(rays, points, rnd) ?: continue
-            if (f.hits < HITS || f.hits < rays.size * 0.15 || f.error > 0.05) continue
+            val expected = sure && abs(wrapAngle(f.turn - map.yaw)) < 0.12 && map.toMap(seat.eye).floorDistance(f.eye) < 0.4
+            if (f.hits < (if (expected) 11 else HITS) || f.hits < rays.size * (if (expected) 0.08 else 0.15) || f.error > 0.05) continue
             // висоту камери знаємо й без фото: чи вона та сама
             if (!high.isNaN() && Math.abs(f.eye.y - k.corner.corner.y - high) > 0.15) continue
             if (f.hits > (best?.fix?.hits ?: 0)) {
-                val e = seat.eye.turned(f.turn)
+                val e = (seat.eye * map.scale).turned(f.turn)
                 best = Seen(k.corner, f, RoomMatch.Place(f.turn, f.eye.x - e.x, f.eye.z - e.z, 1.0))
             }
         }

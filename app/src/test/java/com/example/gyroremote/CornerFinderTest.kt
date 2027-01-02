@@ -72,7 +72,7 @@ class CornerFinderTest {
         for ((eye, look) in listOf(Vec(1.5, 1.1, 1.9) to Vec(0.2, 0.3, 0.0), Vec(2.2, 1.3, 1.3) to Vec(0.0, 0.5, 0.2), Vec(1.3, 1.2, 1.2) to Vec(0.0, 0.4, 0.0))) {
             val real = seat(eye, look)
             val world = real.moved(-0.8, Vec(1.0, 0.0, 2.0))          // світ ARCore повернутий
-            val s = finder.find(draw(real), g, world, eye.y) { true }
+            val s = finder.find(draw(real), g, world, eye.y, MapFrame(0.0, Vec(0.0, 0.0, 0.0)), false) { true }
             assertNotNull("не впізнав з $eye", s)
             val off = s!!.place.of(world.eye).floorDistance(eye)
             println("фото кута: ${s.fix.hits} деталей, похибка %.1f см".format(off * 100))
@@ -82,6 +82,6 @@ class CornerFinderTest {
         // інша кімната з тими самими розмірами, але іншими плямами
         val other = CornerFinderTest()
         for (p in other.paint) p.reverse()
-        assertEquals(null, finder.find(other.draw(seat(Vec(1.5, 1.1, 1.9), Vec(0.2, 0.3, 0.0))), g, from, Double.NaN) { true })
+        assertEquals(null, finder.find(other.draw(seat(Vec(1.5, 1.1, 1.9), Vec(0.2, 0.3, 0.0))), g, from, Double.NaN, MapFrame(0.0, Vec(0.0, 0.0, 0.0)), false) { true })
     }
 }

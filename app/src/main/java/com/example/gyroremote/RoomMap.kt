@@ -38,7 +38,7 @@ fun wrapAngle(a: Double): Double {
 
 class MapMarker(val id: Int, var name: String, var pos: Vec, var dir: Double, val floor: Boolean)
 /** photo - ім'я файлу зі знімком того, що видно з точки; порожньо - фото нема. */
-class MapPoint(var name: String, val pos: Vec, val heading: Double, var photo: String = "")
+class MapPoint(var name: String, var pos: Vec, val heading: Double, var photo: String = "")
 
 /**
  * Одне вимірювання мітки в координатах ARCore.
@@ -107,6 +107,10 @@ class RoomTracker {
     private var yaw = 0.0
     private var shift = Vec(0.0, 0.0, 0.0)
 
+    /** У скільки разів карта більша за світ ARCore: щоразу він міряє кімнату трохи інакше. */
+    var scale = 1.0
+        private set
+
     private var camera = Vec(0.0, 0.0, 0.0)          // у координатах ARCore
     private var cameraDir = 0.0
     private val sights = HashMap<Int, ArrayDeque<MarkerSight>>()
@@ -134,10 +138,10 @@ class RoomTracker {
     }
 
     /** Висота камери над підлогою; NaN - підлоги ще не бачили. */
-    val high get() = worldFloor?.let { camera.y - it } ?: Double.NaN
+    val high get() = worldFloor?.let { (camera.y - it) * scale } ?: Double.NaN
 
     /** На скільки метрів і радіанів нове місце відрізняється від теперішнього. */
-    fun gap(p: RoomMatch.Place): Pair<Double, Double> = position.floorDistance(p.of(camera)) to abs(wrapAngle(p.turn - yaw))
+    fun gap(p: RoomMatch.Place): Pair<Double, Double> = position.floorDistance(p.of(camera * scale)) to abs(wrapAngle(p.turn - yaw))
 
     /** Де була кожна точка в координатах ARCore: лише щоб порівняти похибку без міток. */
     private val rawPoints = HashMap<MapPoint, Vec>()
@@ -146,10 +150,51 @@ class RoomTracker {
     val heading get() = wrapAngle(cameraDir + yaw)
 
     /** Копія зв'язку світу ARCore з картою для інших потоків. */
-    val frame get() = MapFrame(yaw, shift)
+    val frame get() = MapFrame(yaw, shift, scale)
 
-    fun toMap(world: Vec) = world.turned(yaw) + shift
-    fun toWorld(map: Vec) = (map - shift).turned(-yaw)
+    fun toMap(world: Vec) = (world * scale).turned(yaw) + shift
+    fun toWorld(map: Vec) = (map - shift).turned(-yaw) * (1 / scale)
+
+    /** ARCore цього разу міряє інакше: міняємо масштаб, а телефон на карті лишається, де був. */
+    fun rescale(k: Double) {
+        val at = position
+        scale = k
+        place(at)
+    }
+
+    /** Повертає карту так, як вона лежала: після скасованого розтягування. */
+    fun putBack(f: MapFrame) {
+        yaw = f.yaw
+        scale = f.scale
+        shift = f.shift
+        path.clear()
+        forgetSights()
+    }
+
+    /** Розтягує карту: усе, що на ній є, стає на нові місця, а сама вона - точно за кутами. */
+    fun stretch(s: Stretch) {
+        for (m in markers.values) m.pos = s.of(m.pos)
+        for (p in points) p.pos = s.of(p.pos)
+        for (i in loop.indices) loop[i] = s.of(loop[i])
+        for (e in edges + hidden) {
+            e.a = s.of(e.a)
+            e.b = s.of(e.b)
+        }
+        for (i in corners.indices) corners[i] = s.of(corners[i])
+        path.clear()
+        scale = 1.0
+        yaw = s.turn
+        place(s.place(camera) + Vec(0.0, position.y, 0.0))
+        // мітки, які щойно добре бачили, ставимо за самим виміром
+        for ((id, list) in sights) {
+            val m = markers[id] ?: continue
+            if (list.size < 10) continue
+            val e = estimate(list) ?: continue
+            if (e.distance < YAW_DISTANCE && m.pos.floorDistance(toMap(e.pos)) < 0.5) m.pos = toMap(e.pos)
+        }
+        proven = true
+        located = true
+    }
 
     /**
      * Нова сесія ARCore: її початок координат з картою ще не пов'язаний.
@@ -157,6 +202,7 @@ class RoomTracker {
      */
     fun startSession(byRoom: Boolean = false) {
         yaw = 0.0
+        scale = 1.0
         shift = Vec(0.0, 0.0, 0.0)
         located = markers.isEmpty() && !byRoom
         if (located) {                          // без міток старі точки прив'язати нема до чого
@@ -205,13 +251,13 @@ class RoomTracker {
     fun onFloor(worldY: Double) {
         val map = floorY
         if (map == null) {
-            if (located) floorY = worldY + shift.y
+            if (located) floorY = worldY * scale + shift.y
             worldFloor = worldY
             return
         }
         val before = worldFloor
         worldFloor = if (before == null || abs(before - worldY) > 0.15) worldY else before + (worldY - before) * 0.2
-        shift = Vec(shift.x, map - worldFloor!!, shift.z)
+        shift = Vec(shift.x, map - worldFloor!! * scale, shift.z)
     }
 
     /** Висота підлоги в координатах ARCore, поки відкритий екран. */
@@ -389,6 +435,10 @@ class RoomTracker {
         private set
     private var firstMs = 0L
     private var photoMs = -60_000L
+    private var photoAt = Vec(0.0, 0.0, 0.0)
+
+    /** Щойно стали за фото кута і ще поруч: точніше вже ніхто не скаже. Далі - знову стіни й мітки. */
+    private fun nearPhoto(now: Long) = now - photoMs < 60_000 && camera.floorDistance(photoAt) < 1.2
 
     /** Чи час прив'язувати знову: відразу після запуску, а далі раз на 10 секунд. */
     private fun due(now: Long) = !located || now - firstMs < SETTLE_MS || now - boundMs >= BIND_MS
@@ -435,20 +485,20 @@ class RoomTracker {
         var weights = 0.0
         for ((m, e) in fresh) {
             val w = 1 / (0.3 + e.distance * e.distance)
-            sum += (m.pos - e.pos.turned(newYaw)) * w
+            sum += (m.pos - (e.pos * scale).turned(newYaw)) * w
             weights += w
         }
         val newShift = sum * (1 / weights)
 
         val before = position
-        val target = camera.turned(newYaw) + newShift
+        val target = (camera * scale).turned(newYaw) + newShift
         val jump = before.floorDistance(target)
         // під час сканування дрібну різницю не чіпаємо: мітка міряє її грубше за сам ARCore, а сітка розмазалась би
         if (steady && located && !settling && jump < 0.08) {
             bound(now, fresh.minByOrNull { it.second.distance }!!.first.name)
             return
         }
-        if (located && !settling && jump < 0.5 && now - photoMs < 60_000) {
+        if (located && !settling && jump < 0.5 && nearPhoto(now)) {
             // фото кута точніше за мітку: виправляємо не карту, а саму мітку
             for ((m, e) in fresh) if (e.distance < YAW_DISTANCE && m.pos.floorDistance(toMap(e.pos)) > 0.03 && (sights[m.id]?.size ?: 0) >= 10) {
                 m.pos = toMap(e.pos)
@@ -472,10 +522,10 @@ class RoomTracker {
 
     /** Ставить телефон у це місце карти; висоту тримає підлога. */
     private fun place(at: Vec) {
-        val s = at - camera.turned(yaw)
+        val s = at - (camera * scale).turned(yaw)
         val map = floorY
         val world = worldFloor
-        shift = if (map != null && world != null) Vec(s.x, map - world, s.z) else s
+        shift = if (map != null && world != null) Vec(s.x, map - world * scale, s.z) else s
     }
 
     /** Іде сканування: одна мітка не повинна повертати карту посеред нього. */
@@ -492,11 +542,11 @@ class RoomTracker {
     fun byRoom(turn: Double, x: Double, z: Double, now: Long, by: String = "стіни"): List<MapMarker> {
         val photo = by != "стіни"
         val before = position
-        val target = camera.turned(turn) + Vec(x, 0.0, z)
+        val target = (camera * scale).turned(turn) + Vec(x, 0.0, z)
         val off = before.floorDistance(target)
         val angle = wrapAngle(turn - yaw)
         val big = !located || off > 0.35 || abs(angle) > 0.14
-        if (!big && !photo && (!due(now) || now - photoMs < 60_000)) {                          // усе сходиться: чекаємо наступної прив'язки
+        if (!big && !photo && (!due(now) || nearPhoto(now))) {                          // усе сходиться: чекаємо наступної прив'язки
             proven = true
             return emptyList()
         }
@@ -506,7 +556,10 @@ class RoomTracker {
         if (located) correction = off
         if (off > 0.35) path.clear()
         bound(now, by)
-        if (photo) photoMs = now
+        if (photo) {
+            photoMs = now
+            photoAt = camera
+        }
         proven = true
         jumps = 0
         val moved = ArrayList<MapMarker>()
@@ -514,7 +567,7 @@ class RoomTracker {
             val m = markers[id] ?: continue
             if (list.size < KNOWN_SIGHTS || now - list.last().ms > 4000) continue
             val e = estimate(list) ?: continue
-            val at = e.pos.turned(turn) + Vec(x, shift.y, z)
+            val at = (e.pos * scale).turned(turn) + Vec(x, shift.y, z)
             // кут у карті міг бути записаний дзеркальним
             e.dir?.let { m.dir = wrapAngle(it + turn) }
             if (m.pos.floorDistance(at) > 0.3) moved += m

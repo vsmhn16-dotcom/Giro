@@ -223,4 +223,39 @@ class PlaceTest {
         assertEquals(0, wrong)
         assertTrue("$late", late <= 1)
     }
+
+    /** Карта прив'язується за міткою відразу, а далі не частіше ніж раз на 10 секунд і не пливе. */
+    @Test
+    fun bindsEveryTenSeconds() {
+        val t = RoomTracker()
+        t.markers[1] = MapMarker(1, "Мітка 1", Vec(0.0, 1.0, 0.0), 0.0, false)
+        t.startSession()
+        val rnd = Random(4)
+        var binds = 0
+        var last = 0L
+        var first = -1L
+        var worst = 0.0
+        for (k in 0 until 400) {
+            val ms = 1000 + k * 150L                          // хвилина перед міткою
+            val real = Vec(0.9 * cos(k * 0.05), 1.2, 1.6)
+            val drift = Vec(k * 0.0005, 0.0, 0.0)             // ARCore пливе: 20 см за хвилину
+            t.onCamera(real + drift, 0.0)
+            t.onSight(sight(Vec(0.0, 1.0, 0.0) + drift, 0.0, real + drift, ms, rnd, 1.03))
+            if (!t.located) continue
+            if (first < 0) first = ms
+            if (t.boundMs != last) {
+                if (ms - first > 4000) {
+                    binds++
+                    if (last - first > 4000) assertTrue("${t.boundMs - last}", t.boundMs - last >= 10_000)
+                }
+                last = t.boundMs
+            }
+            if (ms - first > 4000) worst = maxOf(worst, t.position.floorDistance(real))
+        }
+        println("прив'язка: перша за %.1f с, далі $binds разів за хвилину, місце ±%.0f см".format((first - 1000) / 1000.0, worst * 100))
+        assertTrue("$first", first in 0..4000)
+        assertTrue("$binds", binds in 4..6)
+        assertTrue("$worst", worst < 0.15)
+        assertEquals("Мітка 1", t.boundBy)
+    }
 }

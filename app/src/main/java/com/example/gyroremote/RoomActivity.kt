@@ -1560,7 +1560,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             before.clear()
             publishMesh()
         }
-        toast("Сітку записано. Щоб вона була у файлі, онови карту: 🗺️")
+        store.save(tracker)
+        tracker.refined = false
+        val n = tracker.markers.size
+        toast("Сітку записано. " + if (n > 0) "Міток запам'ятав: $n. Щоб усе було у файлі, онови карту: 🗺️" else "Міток на карті нема: покажи хоч одну з 1-2 м, щоб прив'язка була швидкою")
     }
 
     /** Записує сітку; сам запис - у потоці worker. */
@@ -2517,6 +2520,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         super.onPause()
         if (pilot.active) finishTrip("Екран закрито")
         if (scanning) finishScan()
+        if (tracker.refined) {
+            store.save(tracker)
+            tracker.refined = false
+        }
         photoWanted = null
         driver.release()
         Board.release()
@@ -3105,9 +3112,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             !tracker.located && visible.isNotEmpty() -> "Бачу мітку. Підійди до неї на 1-2 м і зроби крок убік, не зводячи камери"
             !tracker.located -> "Покажи камері будь-яку мітку з карти"
             misfit -> "⚠️ Не схоже на карту, місце може бути хибне. Поводь камерою по стінах"
-            tracker.proven -> String.format(Locale.US, "Знаю, де я. Кімната збігається на %.0f%%", likeness * 100)
+            visible.any { tracker.markers[it.id] == null && !isProbe(it.id) } ->
+                "Бачу нову мітку ${visible.first { tracker.markers[it.id] == null && !isProbe(it.id) }.id}. Щоб записати її, підійди на 1-2 м і зроби крок убік"
+            tracker.proven -> String.format(Locale.US, "Знаю, де я. Кімната збігається на %.0f%%", likeness * 100) + boundText(now)
             sense.ready && hasDepth -> "Місце приблизне, звіряю з кімнатою"
-            visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема"
+            visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема" + boundText(now)
             else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: if (isProbe(it.id)) "щуп" else "нова ${it.id}" }
         }
         if (adapting && !pilot.active && overlay.caught.isNotEmpty()) lines += "📐 Сітка тримається за ліній: ${overlay.caught.size}"
@@ -3136,6 +3145,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             else String.format(Locale.US, "«%s»: %.1f м, %s", goal.name, g.distance, turnText(g.turn))
         }
     }
+
+    /** За чим і коли карту востаннє прив'язано до кімнати. */
+    private fun boundText(now: Long) =
+        if (tracker.boundMs == 0L) "" else "\n🔗 Прив'язка: ${tracker.boundBy.replaceFirstChar { it.lowercase() }}, ${(now - tracker.boundMs).coerceAtLeast(0) / 1000} с тому"
 
     private fun turnText(turn: Double): String {
         val deg = Math.round(Math.toDegrees(abs(turn)))

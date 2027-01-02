@@ -74,6 +74,8 @@ class RoomTracker {
         const val BASELINE = 1.0              // дві мітки на такій відстані дають точний поворот
         const val JUMP = 0.6                  // різка поправка: віримо лише після повторів
         const val JUMP_TIMES = 10
+        const val BIND_MS = 10_000L           // карту прив'язуємо до кімнати не частіше
+        const val SETTLE_MS = 4_000L          // перша прив'язка уточнюється стільки часу
         const val PATH_STEP = 0.1
     }
 
@@ -167,12 +169,14 @@ class RoomTracker {
         lastStep = null
         correction = 0.0
         rawPoints.clear()
+        born.clear()
     }
 
     /** ARCore зупинявся: збережені вимірювання могли зсунутись. */
     fun forgetSights() {
         sights.clear()
         jumps = 0
+        boundMs = 0L                            // перша ж мітка прив'яже карту, не чекаючи
     }
 
     fun clear() {
@@ -243,6 +247,11 @@ class RoomTracker {
     fun errorTo(p: MapPoint): Pair<Double, Double?> =
         position.floorDistance(p.pos) to rawPoints[p]?.floorDistance(camera)
 
+    private val born = HashMap<Int, Long>()          // коли мітку записано вперше
+
+    /** Місце записаної мітки уточнено: карту варто зберегти. */
+    var refined = false
+
     /** Повертає мітку, якщо її щойно вперше записано на карту. */
     fun onSight(s: MarkerSight): MapMarker? {
         if (s.distance > MAX_DISTANCE) return null
@@ -264,7 +273,23 @@ class RoomTracker {
             if (e.spread > SAVE_SPREAD || e.dir == null) return null
             val m = MapMarker(s.id, "Мітка ${s.id}", toMap(e.pos), wrapAngle(e.dir + yaw), e.floor)
             markers[s.id] = m
+            born[s.id] = s.ms
             return m
+        }
+        // щойно записану мітку ще пів хвилини уточнюємо з кожним поглядом
+        val since = born[s.id]
+        if (since != null) {
+            if (s.ms - since < 30_000 && list.first().ms <= since) {
+                val m = markers.getValue(s.id)
+                val e = estimate(list)
+                if (e?.dir != null && e.spread <= SAVE_SPREAD) {
+                    m.pos = toMap(e.pos)
+                    m.dir = wrapAngle(e.dir + yaw)
+                    refined = true
+                }
+                return null
+            }
+            born.remove(s.id)
         }
         if (list.size >= KNOWN_SIGHTS) align(s.ms)
         return null
@@ -348,7 +373,26 @@ class RoomTracker {
         return atan2(x, z)
     }
 
+    /** Коли і за чим карту востаннє прив'язано до кімнати. */
+    var boundMs = 0L
+        private set
+    var boundBy = ""
+        private set
+    private var firstMs = 0L
+
+    /** Чи час прив'язувати знову: відразу після запуску, а далі раз на 10 секунд. */
+    private fun due(now: Long) = !located || now - firstMs < SETTLE_MS || now - boundMs >= BIND_MS
+
+    private fun bound(now: Long, by: String) {
+        if (!located || boundMs == 0L) firstMs = now
+        located = true
+        boundMs = now
+        boundBy = by
+    }
+
     private fun align(now: Long) {
+        if (!due(now)) return                       // між прив'язками лише збираємо погляди на мітку
+        val settling = !located || boundMs == 0L || now - firstMs < SETTLE_MS
         // усі знайомі мітки, які бачили нещодавно
         val seen = sights.mapNotNull { (id, list) ->
             val m = markers[id] ?: return@mapNotNull null
@@ -370,14 +414,10 @@ class RoomTracker {
             } else if (turns.isEmpty() || proven || steady) yaw  // поворот, перевірений самою кімнатою, точніший за мітку
             else {
                 val t = turns.sumOf { sin(it) }.let { s -> atan2(s, turns.sumOf { cos(it) }) }
-                // одна мітка міряє поворот грубо, тому міняємо потроху; велика різниця має повторитись
-                if (abs(t) < 0.35) {
-                    turned = 0
-                    yaw + t * 0.1
-                } else if (++turned > 25) {
-                    turned = 0
-                    yaw + t
-                } else yaw
+                // одна мітка міряє поворот грубо, тому міняємо частину; велика різниця має повторитись
+                if (abs(t) < 0.35) yaw + t * (if (settling) 0.1 else 0.5)
+                else if (fresh.maxOf { f -> sights[f.first.id]?.count { now - it.ms < 5000 } ?: 0 } >= JUMP_TIMES) yaw + t
+                else return
             }
         }
         // місце - за мітками, які видно зараз, ближчі важать більше
@@ -396,12 +436,13 @@ class RoomTracker {
         val k = when {
             !located -> 1.0
             jump > JUMP -> if (++jumps >= JUMP_TIMES) 1.0 else return
-            else -> 0.25
+            settling -> 0.25
+            else -> 0.8
         }
         jumps = 0
         if (located) correction = jump
         if (jump > JUMP) path.clear()                     // слід до стрибка вже не про ці місця
-        located = true
+        bound(now, fresh.minByOrNull { it.second.distance }!!.first.name)
         yaw = wrapAngle(yaw + wrapAngle(newYaw - yaw) * k)
         place(before + (target - before) * k)
     }
@@ -413,8 +454,6 @@ class RoomTracker {
         val world = worldFloor
         shift = if (map != null && world != null) Vec(s.x, map - world, s.z) else s
     }
-
-    private var turned = 0
 
     /** Іде сканування: одна мітка не повинна повертати карту посеред нього. */
     var steady = false
@@ -432,12 +471,17 @@ class RoomTracker {
         val target = camera.turned(turn) + Vec(x, 0.0, z)
         val off = before.floorDistance(target)
         val angle = wrapAngle(turn - yaw)
-        val k = if (!located || off > 0.35 || abs(angle) > 0.14) 1.0 else 0.4
+        val big = !located || off > 0.35 || abs(angle) > 0.14
+        if (!big && !due(now)) {                          // усе сходиться: чекаємо наступної прив'язки
+            proven = true
+            return emptyList()
+        }
+        val k = if (big) 1.0 else if (now - firstMs < SETTLE_MS) 0.4 else 0.8
         yaw = wrapAngle(yaw + angle * k)
         place(Vec(before.x + (target.x - before.x) * k, before.y, before.z + (target.z - before.z) * k))
         if (located) correction = off
         if (off > 0.35) path.clear()
-        located = true
+        bound(now, "стіни")
         proven = true
         jumps = 0
         val moved = ArrayList<MapMarker>()

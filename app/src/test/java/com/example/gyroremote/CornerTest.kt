@@ -127,4 +127,42 @@ class CornerTest {
         assertEquals(0, fooled)
     }
 
+
+    /** Ріг шафи: боки 60 і 100 см, висота 80. Камера зовні, білі лінії йдуть від нас. */
+    @Test
+    fun outerCorner() {
+        val s = seat(Vec(-1.7, 1.25, -1.4), Vec(0.2, 0.4, 0.2))
+        val l = left * 0.6
+        val r = right * 1.0
+        val marks = listOf(Vec(0.0, 0.0, 0.0), Vec(0.0, 0.8, 0.0), l, r).flatMap { pixel(s, it).toList() }.toDoubleArray()
+        val m = CornerPhoto.read(s, g, marks, 0.0)
+        assertEquals(null, m.error)
+        val c = CornerPhoto("Кут", "", 90, g, s, marks, m.corner, m.left, m.right, null)
+        assertTrue(c.outer)
+        assertTrue(!photo(seat(Vec(2.2, 1.2, 1.9), Vec(0.2, 0.3, 0.2))).outer)
+        fun back(p: Vec) = pixel(s, p).let { (u, v) -> c.place(u, v) }
+        for (p in listOf(Vec(0.0, 0.5, 0.4), Vec(0.7, 0.3, 0.0), Vec(-0.4, 0.0, 0.3), Vec(0.5, 0.0, -0.4))) assertTrue("$p", (back(p)!! - p).length < 1e-6)
+        // вище за шафу і за її краєм - уже не шафа
+        assertTrue(back(Vec(0.5, 1.1, 0.0)).let { it == null || (it - Vec(0.5, 1.1, 0.0)).length > 0.2 })
+        assertTrue(back(Vec(1.4, 0.3, 0.0)).let { it == null || abs(it.y) < 1e-6 })
+        // місце камери за таким кутом
+        val rnd = Random(8)
+        val other = seat(Vec(-1.3, 1.15, -1.9), Vec(0.3, 0.3, 0.1))
+        val w = other.moved(-0.7, Vec(1.0, 0.2, -2.0))
+        val rays = ArrayList<Vec>()
+        val points = ArrayList<Vec>()
+        for (i in 0 until 80) {
+            val p = when (i % 3) {
+                0 -> Vec(0.0, rnd.nextDouble() * 0.8, rnd.nextDouble() * 0.6)
+                1 -> Vec(rnd.nextDouble(), rnd.nextDouble() * 0.8, 0.0)
+                else -> Vec(-rnd.nextDouble(), 0.0, rnd.nextDouble() - 0.5)
+            }
+            points += back(p) ?: continue
+            val (u, v) = pixel(other, p)
+            rays += w.ray((u + rnd.nextGaussian() - g.cx) / g.fx, (v + rnd.nextGaussian() - g.cy) / g.fy)
+        }
+        val f = PhotoFix.solve(rays, points, rnd)!!
+        println("за зовнішнім кутом: похибка %.1f см".format((f.eye - other.eye).length * 100))
+        assertTrue((f.eye - other.eye).length < 0.03 && abs(wrapAngle(f.turn - 0.7)) < 0.01)
+    }
 }

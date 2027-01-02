@@ -28,24 +28,21 @@ object Photos {
     /** Копія кадру: сам кадр треба негайно віддати ARCore. */
     class Raw(val nv21: ByteArray, val width: Int, val height: Int, val degrees: Int)
 
+    fun layer(p: Image.Plane) = Pixels.Layer(p.buffer, p.rowStride, p.pixelStride)
+
     fun copy(image: Image, degrees: Int): Raw {
-        val w = image.width
-        val h = image.height
-        val out = ByteArray(w * h * 3 / 2)
-        val y = image.planes[0]
-        for (r in 0 until h) {
-            y.buffer.position(r * y.rowStride)
-            y.buffer.get(out, r * w, w)
-        }
-        val u = image.planes[1]
-        val v = image.planes[2]
-        var i = w * h
-        for (r in 0 until h / 2) for (c in 0 until w / 2) {
-            out[i++] = v.buffer.get(r * v.rowStride + c * v.pixelStride)
-            out[i++] = u.buffer.get(r * u.rowStride + c * u.pixelStride)
-        }
-        return Raw(out, w, h, degrees)
+        val p = image.planes
+        return Raw(Pixels.nv21(layer(p[0]), layer(p[1]), layer(p[2]), image.width, image.height), image.width, image.height, degrees)
     }
+
+    /** Фото зіпсувала стара версія: замість кімнати самі смуги. */
+    fun striped(grey: Mat): Boolean {
+        val b = ByteArray(grey.cols() * grey.rows())
+        grey.get(0, 0, b)
+        return Pixels.striped(b, grey.cols(), grey.rows())
+    }
+
+    fun striped(b: Bitmap): Boolean = grey(b).let { m -> striped(m).also { m.release() } }
 
     /** Знімок як є, без повороту: за ним шукаємо місце камери. */
     fun save(r: Raw, to: OutputStream) {

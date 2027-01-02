@@ -45,6 +45,22 @@ class CornerPhoto(
     val name: String, val photo: String, val degrees: Int, val glass: Glass, val seat: Seat, val marks: DoubleArray,
     val corner: Vec, val left: Vec, val right: Vec, val deep: Deep?
 ) {
+    /** Зовнішній кут: ріг шафи чи виступ стіни. Внутрішній: дві стіни сходяться від нас. */
+    val outer = isOuter(seat.eye, corner, left, right)
+
+    // шафа не безмежна: її боки кінчаються там, де людина закінчила лінії
+    private val longLeft: Double
+    private val longRight: Double
+    private val highest: Double
+
+    init {
+        val m = if (outer) read(seat, glass, marks, corner.y) else null
+        val known = m != null && m.error == null
+        longLeft = if (known) m!!.leftEnd.floorDistance(corner) * 1.03 else 99.0
+        longRight = if (known) m!!.rightEnd.floorDistance(corner) * 1.03 else 99.0
+        highest = if (known) m!!.top + 0.02 else 99.0
+    }
+
     /** Місце на карті того, що видно в пікселі. null - не на підлозі й не на цих стінах. */
     fun place(u: Double, v: Double): Vec? {
         val x = (u - glass.cx) / glass.fx
@@ -52,13 +68,14 @@ class CornerPhoto(
         val r = seat.ray(x, y)
         var k = 1e9
         if (r.y < -1e-3) k = (corner.y - seat.eye.y) / r.y
-        for (d in listOf(left, right)) {
+        for ((d, long) in listOf(left to longLeft, right to longRight)) {
             val n = Vec(d.z, 0.0, -d.x)                      // стіна стоїть уздовж d
             val dot = r.dot(n)
             if (abs(dot) < 1e-4) continue
             val t = (corner - seat.eye).dot(n) / dot
             if (t <= 0.1 || t >= k) continue
-            if ((seat.eye + r * t - corner).dot(d) > -0.03) k = t
+            val at = seat.eye + r * t
+            if ((at - corner).dot(d) in -0.03..long && at.y < highest) k = t
         }
         val z = depth(x, y)
         // меблі й рослини стоять перед стіною: там віримо глибині, на самій стіні - лініям
@@ -81,6 +98,14 @@ class CornerPhoto(
 
     companion object {
         const val FAR = 7.0
+
+        /** Внутрішній кут видно лише зсередини, між двома його стінами; зовнішній - звідусіль, окрім того місця. */
+        fun isOuter(eye: Vec, corner: Vec, left: Vec, right: Vec): Boolean {
+            val e = eye - corner
+            val det = left.x * right.z - left.z * right.x
+            if (abs(det) < 1e-6) return false
+            return (e.x * right.z - e.z * right.x) / det < -0.05 || (left.x * e.z - left.z * e.x) / det < -0.05
+        }
 
         /** Що означають позначені лінії: кут і напрямки стін у світі, де стоїть seat. */
         class Marked(val corner: Vec, val left: Vec, val right: Vec, val leftEnd: Vec, val rightEnd: Vec, val top: Double, val error: String? = null)

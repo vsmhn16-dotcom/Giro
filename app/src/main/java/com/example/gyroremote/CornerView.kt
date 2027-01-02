@@ -14,11 +14,19 @@ import kotlin.math.hypot
 
 /** Фото кута з трьома лініями: рожева вертикальна і дві білі вздовж підлоги. Чотири точки тягнуться пальцем. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class CornerView(context: Context, private val picture: Bitmap, private val flip: Flip, val marks: DoubleArray, private val fixed: Boolean = false) : View(context) {
+class CornerView(
+    context: Context, private val picture: Bitmap, private val flip: Flip, val marks: DoubleArray, private val fixed: Boolean = false,
+    private val about: (DoubleArray) -> String = { "" }
+) : View(context) {
     private val d = resources.displayMetrics.density
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+    private val words = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+    }
+    private var said = about(marks)
     private val at = Matrix()
     private var k = 1f
     private var x0 = 0f
@@ -62,7 +70,30 @@ class CornerView(context: Context, private val picture: Bitmap, private val flip
             dot.color = if (i == 1) PINK else if (i == 0) YELLOW else Color.WHITE
             c.drawCircle(spots[i].first, spots[i].second, (if (i == held) 4 else 8) * d, dot)
         }
+        if (said.isNotEmpty()) {
+            words.textSize = 15 * d
+            val wide = words.measureText(said)
+            if (wide > width - 24 * d) words.textSize *= (width - 24 * d) / wide
+            dot.color = 0xCC000000.toInt()
+            c.drawRoundRect(width / 2f - minOf(wide, width - 24 * d) / 2 - 8 * d, height - 34 * d, width / 2f + minOf(wide, width - 24 * d) / 2 + 8 * d, height - 6 * d, 8 * d, 8 * d, dot)
+            c.drawText(said, width / 2f, height - 15 * d, words)
+        }
         if (held >= 0) lens(c, spots)
+    }
+
+    /** Білі лінії в інший бік: донизу - кут внутрішній, догори - зовнішній. */
+    fun turnOver() {
+        val cy = flip.show(marks[0], marks[1]).second
+        for (i in 2..3) {
+            val (x, y) = flip.show(marks[i * 2], marks[i * 2 + 1])
+            // те, що далі від камери, на знімку коротше
+            val to = if (y > cy) cy - (y - cy) * 0.45 else cy + (cy - y) / 0.45
+            val (u, v) = flip.back(x, to.coerceIn(0.0, flip.tall - 1.0))
+            marks[i * 2] = u
+            marks[i * 2 + 1] = v
+        }
+        said = about(marks)
+        invalidate()
     }
 
     /** Лупа: палець закриває саме те місце, у яке треба влучити. */
@@ -107,6 +138,7 @@ class CornerView(context: Context, private val picture: Bitmap, private val flip
                 marks[held * 2 + 1] = v
                 lastX = e.x
                 lastY = e.y
+                said = about(marks)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> held = -1
         }

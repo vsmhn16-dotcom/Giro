@@ -38,6 +38,20 @@ class CommandsTest {
         assertEquals(3, p("робот периметр три кола")!!.number)
         assertEquals(0, p("робот периметр без зупинки")!!.number)
         p("робот повернись на три години")!!.let { assertEquals(Ask.TURN_CLOCK, it.ask); assertEquals(3, it.number) }
+        // так пише Google: великі літери, цифри, кличний відмінок
+        assertEquals(Ask.FORWARD, p("Роботе, уперед")!!.ask)
+        p("Робот повернись на 3 години")!!.let { assertEquals(Ask.TURN_CLOCK, it.ask); assertEquals(3, it.number) }
+        assertEquals(12, p("робот повернись на 12 годину")!!.number)
+        assertEquals(6, p("робот повернись на 6:00")!!.number)
+        assertEquals(3, p("робот периметр 3 кола")!!.number)
+        assertEquals(5, p("робот периметр проти годинника 5 кіл")!!.number)
+        val stepan = { s: String -> Commands.parse(s, listOf("Степан"), true, listOf("Стіл", "Стіл 2", "Б")) }
+        assertEquals(Ask.HELLO, stepan("Степане")!!.ask)
+        assertEquals(Ask.BACK, stepan("Степане їдь назад")!!.ask)
+        assertEquals(Ask.BACK, stepan("стєпан назад")!!.ask)
+        assertEquals("Стіл 2", stepan("Степан їдь до столу 2")?.point?.ifEmpty { "Стіл 2" })
+        assertEquals("Б", stepan("Степан їдь до точки Б")!!.point)
+        assertEquals(null, stepan("степова дорога назад"))
         assertEquals(Ask.LEFT, p("робот ліворучь")!!.ask)            // недочув літеру
     }
 

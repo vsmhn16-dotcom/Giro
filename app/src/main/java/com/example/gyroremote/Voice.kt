@@ -3,13 +3,18 @@ package com.example.gyroremote
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
@@ -45,11 +50,14 @@ class Voice(private val context: Context) {
     private val prefs = context.getSharedPreferences("voice", Context.MODE_PRIVATE)
     private val modelDir = File(context.filesDir, "vosk-uk")
 
-    /** Робот почув фразу. Викликається в головному потоці. */
-    var onText: (String) -> Unit = {}
+    /** Робот почув фразу; кілька варіантів, найімовірніший - перший. Викликається в головному потоці. */
+    var onText: (List<String>) -> Unit = {}
 
     /** Почув «стоп», не чекаючи кінця фрази. */
     var onStop: () -> Unit = {}
+
+    /** Гучність мікрофона 0..1: видно, чи він узагалі чує. */
+    var onLevel: (Float) -> Unit = {}
 
     /** Що чує просто зараз, ще до кінця фрази. */
     var onPartial: (String) -> Unit = {}
@@ -58,6 +66,28 @@ class Voice(private val context: Context) {
     var onState: (String) -> Unit = {}
 
     // ==================== Налаштування ====================
+
+    /** Чим розпізнаємо. Порожньо - людина ще не вибирала. */
+    enum class Engine(val title: String) {
+        GOOGLE("Google: розуміє найкраще. Звук іде на сервери Google"),
+        GOOGLE_OFFLINE("Google без інтернету: спершу завантаж у ньому українську"),
+        VOSK("Vosk: звук не виходить з телефона, але українську розуміє погано")
+    }
+
+    var engine: Engine?
+        get() = prefs.getString("engine", null)?.let { s -> Engine.values().firstOrNull { it.name == s } }
+        set(v) = prefs.edit().putString("engine", v?.name).apply()
+
+    val hasGoogle get() = SpeechRecognizer.isRecognitionAvailable(context)
+    private val google get() = engine == Engine.GOOGLE || engine == Engine.GOOGLE_OFFLINE
+
+    /** Чи все є, щоб слухати вибраним способом. */
+    val canListen get() = if (google) hasGoogle else hasModel
+
+    /** Vosk без списку команд: пише все, що чує. Для перевірки. */
+    var anyWords: Boolean
+        get() = prefs.getBoolean("anyWords", false)
+        set(v) = prefs.edit().putBoolean("anyWords", v).apply()
 
     var listen: Boolean
         get() = prefs.getBoolean("listen", false)
@@ -185,7 +215,8 @@ class Voice(private val context: Context) {
 
     private var ear: Ear? = null
     private var phrases = listOf<String>()
-    val listening get() = ear != null
+    private var googleEar: GoogleEar? = null
+    val listening get() = ear != null || googleEar != null
 
     /** Наступну фразу розпізнати будь-якими словами: людина називає точку. */
     @Volatile var freeSpeech = false
@@ -198,12 +229,17 @@ class Voice(private val context: Context) {
 
     /** Чому не можемо слухати; null - слухаємо. */
     fun startListening(): String? {
-        if (ear != null) return null
-        if (downloading) return "Модель ще завантажується"
-        if (!hasModel) return "Спершу завантаж модель мови: 🎤 Голос"
+        if (listening) return null
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return "Потрібен дозвіл на мікрофон"
         }
+        if (google) {
+            if (!hasGoogle) return "На телефоні нема розпізнавання Google. Постав програму Google або вибери Vosk"
+            googleEar = GoogleEar(engine == Engine.GOOGLE_OFFLINE).also { it.start() }
+            return null
+        }
+        if (downloading) return "Модель ще завантажується"
+        if (!hasModel) return "Спершу завантаж модель мови: 🎤 Голос"
         ear = Ear(phrases).also { it.start() }
         return null
     }
@@ -211,6 +247,148 @@ class Voice(private val context: Context) {
     fun stopListening() {
         ear?.alive = false
         ear = null
+        googleEar?.close()
+        googleEar = null
+    }
+
+    /**
+     * Розпізнавання Google. Воно слухає по одній фразі й щоразу вимикається, тож відразу
+     * починаємо знову. Усе в головному потоці: так вимагає Android.
+     */
+    private inner class GoogleEar(private val offline: Boolean) : RecognitionListener {
+        private var alive = true
+        private val recognizer = SpeechRecognizer.createSpeechRecognizer(context).also { it.setRecognitionListener(this) }
+        private val sound = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        private var muted = false
+        private var stopped = false
+        private var told = false
+        private var lastMs = 0L
+        private val begin = Runnable { start() }
+        private val loud = Runnable { mute(false) }
+        private val guard = object : Runnable {
+            override fun run() {
+                if (!alive) return
+                // служба інколи мовчки засинає
+                if (System.currentTimeMillis() - lastMs > 15_000) {
+                    recognizer.cancel()
+                    again(200)
+                }
+                main.postDelayed(this, 5000)
+            }
+        }
+
+        init {
+            main.postDelayed(guard, 5000)
+        }
+
+        fun start() {
+            if (!alive) return
+            stopped = false
+            lastMs = System.currentTimeMillis()
+            if (!talking()) mute(true)                       // щоразу пікати не треба
+            recognizer.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "uk-UA")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                if (offline) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            })
+            main.postDelayed(loud, 1500)                     // якщо служба не відповість, звук усе одно повернеться
+        }
+
+        private fun again(ms: Long) {
+            if (!alive) return
+            main.removeCallbacks(begin)
+            main.postDelayed(begin, ms)
+        }
+
+        private fun mute(on: Boolean) {
+            if (!on) main.removeCallbacks(loud)
+            if (on == muted) return
+            try {
+                sound.adjustStreamVolume(AudioManager.STREAM_MUSIC, if (on) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE, 0)
+                muted = on
+            } catch (_: SecurityException) {
+                // режим «Не турбувати»: нехай пікає
+            }
+        }
+
+        fun close() {
+            alive = false
+            main.removeCallbacks(begin)
+            main.removeCallbacks(guard)
+            mute(false)
+            recognizer.destroy()
+        }
+
+        override fun onReadyForSpeech(p: Bundle?) {
+            lastMs = System.currentTimeMillis()
+            main.removeCallbacks(loud)
+            main.postDelayed(loud, 250)
+            if (!told) onState("Слухаю")
+            told = true
+        }
+
+        override fun onRmsChanged(db: Float) {
+            lastMs = System.currentTimeMillis()
+            onLevel(((db + 2) / 12).coerceIn(0f, 1f))
+        }
+
+        private fun words(b: Bundle?) = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.filter { it.isNotBlank() } ?: emptyList()
+
+        override fun onPartialResults(b: Bundle?) {
+            lastMs = System.currentTimeMillis()
+            val w = words(b)
+            if (!alive || w.isEmpty()) return
+            if (!stopped && w.any { Commands.isStop(it) }) {
+                stopped = true                               // СТОП не чекає кінця фрази
+                onStop()
+            } else if (!stopped) onPartial(w[0])
+        }
+
+        override fun onResults(b: Bundle?) {
+            lastMs = System.currentTimeMillis()
+            val w = words(b)
+            if (!alive) return
+            val already = stopped
+            again(60)
+            if (w.isEmpty() || already) return
+            if (w.any { Commands.isStop(it) }) onStop() else if (!talking()) onText(w)
+        }
+
+        override fun onError(code: Int) {
+            lastMs = System.currentTimeMillis()
+            if (!alive) return
+            when (code) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> again(100)
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    recognizer.cancel()
+                    again(700)
+                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                    onState("Google не має дозволу на мікрофон. Налаштування телефона → Програми → Google → Дозволи → Мікрофон")
+                    again(10_000)
+                }
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER -> {
+                    onState(if (offline) "Google просить інтернет: українську для роботи без нього ще не завантажено" else "Нема зв'язку з Google. Перевір інтернет")
+                    again(4000)
+                }
+                12, 13 -> {                                  // мова не підтримується або ще не завантажена
+                    onState("У Google на цьому телефоні нема української" + if (offline) " для роботи без інтернету" else "")
+                    again(10_000)
+                }
+                else -> {
+                    onState("Google: помилка $code, пробую ще")
+                    again(1500)
+                }
+            }
+        }
+
+        override fun onBeginningOfSpeech() {}
+        override fun onBufferReceived(p: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onEvent(type: Int, p: Bundle?) {}
     }
 
     private inner class Ear(@Volatile var phrases: List<String>) : Thread("ear") {
@@ -234,6 +412,8 @@ class Voice(private val context: Context) {
                 if (mic.state != AudioRecord.STATE_INITIALIZED) throw IOException("мікрофон зайнятий")
                 mic.startRecording()
                 tell("Слухаю")
+                val any = anyWords
+                var levelMs = 0L
                 var used: List<String>? = null
                 var wasFree = false
                 var stopped = false
@@ -242,12 +422,21 @@ class Voice(private val context: Context) {
                 while (alive) {
                     val n = mic.read(buffer, 0, buffer.size)
                     if (n <= 0) throw IOException("мікрофон замовк")
+                    val now = System.currentTimeMillis()
+                    if (now - levelMs > 150) {
+                        levelMs = now
+                        var top = 0
+                        for (q in 0 until n) top = maxOf(top, Math.abs(buffer[q].toInt()))
+                        // шкала вуха: від тихої кімнати до голосу поруч
+                        val loud = if (top < 30) 0f else (Math.log10(top / 30.0) / 2.6).toFloat().coerceIn(0f, 1f)
+                        main.post { if (alive) onLevel(loud) }
+                    }
                     if (used !== phrases) {
                         used = phrases
                         commands?.close()
                         commands = Recognizer(model, RATE.toFloat(), json(used, words))
                     }
-                    val isFree = freeSpeech && !talking()
+                    val isFree = (freeSpeech || any) && !talking()
                     if (isFree && free == null) free = Recognizer(model, RATE.toFloat())
                     val r = (if (isFree) free else commands) ?: continue
                     if (isFree != wasFree) {
@@ -294,7 +483,7 @@ class Voice(private val context: Context) {
                 // поки робот говорить, він чує сам себе: тоді діє лише СТОП
                 if (Commands.isStop(text)) {
                     if (!already) onStop()
-                } else if (!echo && !already) onText(text)
+                } else if (!echo && !already) onText(listOf(text))
             }
         }
 

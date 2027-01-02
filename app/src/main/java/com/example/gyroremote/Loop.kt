@@ -105,8 +105,29 @@ class Loop private constructor(val points: List<Vec>) {
             return simplify(p.subList(0, at + 1), tolerance).dropLast(1) + simplify(p.subList(at, p.size), tolerance)
         }
 
+        /** Між якими сусідами поставити новий кут, щоб лінія подовжилась найменше: його номер у списку. */
+        fun place(p: List<Vec>, q: Vec): Int {
+            if (p.size < 3) return p.size
+            return p.indices.minByOrNull { i ->
+                val b = p[(i + 1) % p.size]
+                p[i].floorDistance(q) + q.floorDistance(b) - p[i].floorDistance(b)
+            }!! + 1
+        }
+
+        /** Переставляє кути так, щоб лінія себе не перетинала. Самі місця лишаються. */
+        fun untangle(p: List<Vec>): List<Vec> {
+            val out = p.toMutableList()
+            repeat(300) {
+                val pair = crossing(out) ?: return out
+                out.subList(pair.first + 1, pair.second + 1).reverse()
+            }
+            return out
+        }
+
         /** Чи перетинає лінія сама себе: такий периметр їхати не варто. */
-        fun crosses(p: List<Vec>): Boolean {
+        fun crosses(p: List<Vec>) = crossing(p) != null
+
+        private fun crossing(p: List<Vec>): Pair<Int, Int>? {
             fun side(a: Vec, b: Vec, c: Vec) = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
             for (i in p.indices) for (j in i + 1 until p.size) {
                 if (j == i + 1 || i == 0 && j == p.size - 1) continue
@@ -114,9 +135,9 @@ class Loop private constructor(val points: List<Vec>) {
                 val b = p[(i + 1) % p.size]
                 val c = p[j]
                 val d = p[(j + 1) % p.size]
-                if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return true
+                if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return i to j
             }
-            return false
+            return null
         }
     }
 }

@@ -36,6 +36,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -218,6 +219,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private var questionUntil = 0L
     private var heardLabel: TextView? = null
     private var modelButton: TextView? = null
+    private var levelBar: ProgressBar? = null
+    private var engineButton: TextView? = null
 
     @Volatile private var session: Session? = null
     private var installAsked = false
@@ -281,11 +284,15 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         voice = Voice(this)
         voice.onText = { onHeard(it) }
         voice.onStop = { onVoiceStop() }
-        voice.onPartial = { heardLabel?.text = "Чую: $it" }
+        voice.onPartial = { s ->
+            val words = Commands.clean(s.replace("[unk]", ""))
+            heardLabel?.text = if (words.isEmpty()) "Чую голос, але таких слів нема в списку команд" else "Чую: $words"
+        }
+        voice.onLevel = { levelBar?.progress = (it * 100).toInt() }
         voice.onState = { s ->
             say(s)
             heardLabel?.text = if (s == "Слухаю") "Слухаю. Скажи: «${voice.name}, привіт»" else s
-            if (voice.hasModel) modelButton?.text = "⬇️ Завантажити модель заново"
+            if (voice.hasModel) modelButton?.text = "⬇️ Завантажити модель Vosk заново"
             showToggles()
         }
         buildScreen()
@@ -324,6 +331,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         map = RoomMapView(this)
         map.onEdited = { loopChanged() }
         map.onLine = { onLineDrawn(it) }
+        map.onPick = { pick(it) }
+        overlay.onPick = { pick(it) }
+        overlay.onLoopMoved = { loopChanged() }
         map.setOnClickListener {
             mapBig = !mapBig
             placeMap()
@@ -451,8 +461,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun placeMap() {
         val m = resources.displayMetrics
-        val size = if (mapBig) minOf(m.widthPixels * 95 / 100, m.heightPixels * 55 / 100) else dp(120)
-        map.layoutParams = FrameLayout.LayoutParams(size, size, if (mapBig) Gravity.CENTER else Gravity.END or Gravity.TOP)
+        val wide = if (mapBig) m.widthPixels * 96 / 100 else dp(120)
+        val high = if (mapBig) minOf(m.heightPixels * 60 / 100, m.heightPixels - dp(68 + 54 + 80)) else dp(120)
+        map.layoutParams = FrameLayout.LayoutParams(wide, high, if (mapBig) Gravity.CENTER else Gravity.END or Gravity.TOP)
             .apply { if (!mapBig) setMargins(0, dp(100), dp(6), 0) else bottomMargin = dp(60) }
         showLinesButton()
     }
@@ -884,6 +895,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun lapsText() = if (laps == 0) "без зупинки" else "$laps"
 
     private fun refreshRoute() {
+        if (Loop.crosses(tracker.loop)) {                    // точки ставлять у будь-якому порядку
+            val clean = Loop.untangle(tracker.loop)
+            tracker.loop.clear()
+            tracker.loop += clean
+        }
         val r = if (tracker.loop.size >= 3 && !Loop.crosses(tracker.loop)) Loop.of(tracker.loop, clockwise) else null
         overlay.route = r
         map.route = r
@@ -891,9 +907,40 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         map.invalidate()
     }
 
+    private fun pick(p: Vec?) {
+        map.picked = p
+        overlay.picked = p
+    }
+
+    /** Периметр за сіткою: обійти вільну підлогу, не ближче заданого до стін і меблів. */
+    private fun autoLoop() {
+        if (mesh == null) {
+            toast("Спершу відскануй кімнату: 🕸️. Периметр складаю за сіткою")
+            return
+        }
+        val all = listOf(35, 40, 50, 60, 80)
+        choose("Відстань від середини робота до стін і меблів", all.map { "$it см" + if (it == 50) " (звичайно)" else if (it < 40) ": впритул" else "" }) { i ->
+            val floorAt = tracker.floorY
+            worker.execute {
+                val m = mesh
+                val floor = m?.floorY ?: floorAt
+                val line = if (m == null || floor == null) null else Outline.of(scan.tiles(), m.edges, floor, all[i] / 100.0)
+                runOnUiThread {
+                    if (line == null) toast("Вільної підлоги замало. Вибери меншу відстань або доскануй підлогу")
+                    else {
+                        tracker.loop.clear()
+                        tracker.loop += line
+                        pick(null)
+                        loopChanged()
+                    }
+                }
+            }
+        }
+    }
+
     private fun loopChanged() {
-        store.save(tracker)
         refreshRoute()
+        store.save(tracker)
         val n = tracker.loop.size
         say(
             when {
@@ -923,7 +970,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         showLoopBar()
         say(
             if (tracker.floorY == null) "Повільно поводи камерою по підлозі, щоб я її побачив"
-            else "Торкайся підлоги на відео - ставиш кути. Або веди пальцем лінію"
+            else "Торкнись підлоги - новий кут. Кут можна тягнути. 🪄 складе периметр сам"
         )
         showToggles()
     }
@@ -931,17 +978,23 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun showLoopBar() {
         editBar.removeAllViews()
         add(editBar, icon("📌", "Кут тут") {
-            tracker.loop += tracker.position.let { Vec(it.x, tracker.floorY ?: it.y, it.z) }
+            val p = tracker.position.let { Vec(it.x, tracker.floorY ?: it.y, it.z) }
+            tracker.loop.add(Loop.place(tracker.loop, p), p)
+            pick(p)
             loopChanged()
         })
         add(editBar, icon("↩️", "Прибрати") {
-            if (tracker.loop.isNotEmpty()) tracker.loop.removeAt(tracker.loop.size - 1)
+            val i = tracker.loop.indexOf(map.picked)
+            if (i >= 0) tracker.loop.removeAt(i) else if (tracker.loop.isNotEmpty()) tracker.loop.removeAt(tracker.loop.size - 1)
+            pick(null)
             loopChanged()
         })
         add(editBar, icon("🗑️", "Стерти") {
             tracker.loop.clear()
+            pick(null)
             loopChanged()
         })
+        add(editBar, icon("🪄", "Сам") { autoLoop() })
         add(editBar, icon("🔍", "На карті") {
             mapBig = !mapBig
             placeMap()
@@ -960,7 +1013,6 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 showLoopBar()
             }
         })
-        add(editBar, icon("▶️", "Поїхали", ON) { if (ready()) driveLoop(clockwise, laps) })
         add(editBar, icon("✅", "Готово") { closeEditor() })
         showBar(true)
     }
@@ -971,8 +1023,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             return
         }
         val length = touched.zipWithNext { a, b -> a.floorDistance(b) }.sum()
-        if (length < 0.25) tracker.loop += touched.last()    // торкнулись - один кут
-        else tracker.loop += Loop.simplify(touched)          // провели пальцем - ціла лінія
+        val new = if (length < 0.25) listOf(touched.last())  // торкнулись - один кут
+        else Loop.simplify(touched)                          // провели пальцем - ціла лінія
+        tracker.loop.addAll(Loop.place(tracker.loop, new.first()), new)
+        pick(new.last())
         loopChanged()
     }
 
@@ -1754,6 +1808,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun setListening(on: Boolean) {
         voice.listen = on
+        if (on && voice.engine == null) {
+            chooseEngine()
+            return
+        }
         if (!on) {
             voice.stopListening()
             showToggles()
@@ -1763,11 +1821,44 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (!granted) askMicrophone.launch(Manifest.permission.RECORD_AUDIO) else listenNow()
     }
 
+    /** Чим розпізнавати мову. Google точніший, але чує все, що сказано, тому вибирає людина. */
+    private fun chooseEngine() {
+        val all = Voice.Engine.values()
+        AlertDialog.Builder(this).setTitle("Чим розпізнавати голос?")
+            .setItems(all.map { it.title }.toTypedArray()) { _, i ->
+                voice.stopListening()
+                voice.engine = all[i]
+                engineButton?.text = "🧠 ${engineName()}"
+                if (all[i] == Voice.Engine.GOOGLE_OFFLINE) AlertDialog.Builder(this).setTitle("Українська без інтернету")
+                    .setMessage("Один раз завантаж мову: програма Google → твоє фото → Налаштування → Голос → Розпізнавання мовлення офлайн → Українська. Назви пунктів можуть трохи відрізнятись.")
+                    .setPositiveButton("Добре", null).show()
+                if (voice.listen) setListening(true)
+                showToggles()
+            }
+            .setOnCancelListener { if (voice.engine == null) voice.listen = false }
+            .show()
+    }
+
+    private fun engineName() = when (voice.engine) {
+        Voice.Engine.GOOGLE -> "Розпізнає Google через інтернет"
+        Voice.Engine.GOOGLE_OFFLINE -> "Розпізнає Google без інтернету"
+        Voice.Engine.VOSK -> "Розпізнає Vosk без інтернету"
+        null -> "Вибрати, чим розпізнавати"
+    }
+
     private fun showVoice() {
         val box = panel()
-        val heard = small(if (!voice.hasModel) "Щоб робот розумів слова без інтернету, один раз завантаж модель мови." else if (voice.listening) "Слухаю. Скажи: «${voice.name}, привіт»" else "Не слухаю")
+        val heard = small(if (voice.engine == null) "Вибери, чим розпізнавати голос. Google розуміє українську набагато краще за Vosk." else if (!voice.canListen) "Щоб робот розумів слова без інтернету, один раз завантаж модель мови." else if (voice.listening) "Слухаю. Скажи: «${voice.name}, привіт»" else "Не слухаю")
         heardLabel = heard
         box.addView(heard)
+        // смужка рухається від голосу - отже, мікрофон чує
+        box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }.also { levelBar = it })
+        box.addView(small("Смужка рухається, коли мікрофон чує голос."))
+        engineButton = MaterialButton(this).apply {
+            text = "🧠 ${engineName()}"
+            isAllCaps = false
+            setOnClickListener { chooseEngine() }
+        }.also { box.addView(it) }
         box.addView(check("🎤 Слухати команди", voice.listen) { setListening(it) })
         box.addView(check("🔊 Відповідати голосом", voice.answer) { voice.answer = it })
         box.addView(check("Слухати без імені (частіше помиляється)", !voice.needName) {
@@ -1804,7 +1895,14 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             ticker.postDelayed({ if (!voice.hasUkrainian) askUkrainianVoice() }, 1500)
         }
         button("📋 Список команд") { showCommands() }
-        modelButton = button(if (voice.hasModel) "⬇️ Завантажити модель заново" else "⬇️ Завантажити модель мови") {
+        box.addView(check("Vosk: писати будь-які слова, не лише команди (для перевірки)", voice.anyWords) {
+            voice.anyWords = it
+            if (voice.engine == Voice.Engine.VOSK && voice.listening) {
+                voice.stopListening()
+                listenNow()
+            }
+        })
+        modelButton = button(if (voice.hasModel) "⬇️ Завантажити модель Vosk заново" else "⬇️ Завантажити модель Vosk") {
             choose("Яку модель?", voice.kinds.map { it.title }) { voice.download(voice.kinds[it]) }
         }
         AlertDialog.Builder(this).setTitle("🎤 Голос").setView(ScrollView(this).apply { addView(box) })
@@ -1812,8 +1910,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             .setOnDismissListener {
                 heardLabel = null
                 modelButton = null
+                levelBar = null
+                engineButton = null
                 keepNames()
             }.show()
+        if (voice.engine == null) chooseEngine()
     }
 
     private fun askUkrainianVoice() {
@@ -1852,7 +1953,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         voice.say(s)
     }
 
-    private fun onHeard(said: String) {
+    private fun onHeard(all: List<String>) {
+        // Google дає кілька варіантів: беремо перший, який схожий на команду
+        val points = tracker.points.map { it.name }
+        val said = all.firstOrNull { Commands.parse(it, voice.names, voice.needName, points) != null } ?: all[0]
         heardLabel?.text = "Чую: $said"
         val now = SystemClock.elapsedRealtime()
         pace.wake(now)
@@ -1868,7 +1972,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (h == null) {
             // показуємо почуте, щоб було видно: мікрофон працює, не підійшли слова
             val words = Commands.clean(said.replace("[unk]", ""))
-            if (words.isNotEmpty()) say("👂 Чую: «$words». " + if (voice.needName && voice.names.none { it in words.split(" ") }) "Почни з імені: ${voice.name}" else "Такої команди не знаю")
+            if (words.isNotEmpty()) say("👂 Чую: «$words». " + if (voice.needName && words.split(" ").none { Commands.isName(it, voice.names) }) "Почни з імені: ${voice.name}" else "Такої команди не знаю")
             return
         }
         if (voice.locked && h.ask != Ask.UNLOCK) return        // СТОП сюди не потрапляє, він окремо
@@ -1888,7 +1992,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     }
 
     private fun nameByVoice(said: String) {
-        val name = Commands.clean(said).split(" ").filterNot { it in voice.names }.take(2).joinToString(" ").replaceFirstChar { it.uppercase() }
+        val name = Commands.clean(said).split(" ").filterNot { Commands.isName(it, voice.names) }.take(2).joinToString(" ").replaceFirstChar { it.uppercase() }
         if (name.isEmpty() || !tracker.located) {
             answer("Не розчув назву. Точку не записано.")
             return
@@ -2062,7 +2166,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         pace.wake(SystemClock.elapsedRealtime())
         val l = lens
         if (l != null) wide.open(l) else startAr()
-        if (voice.listen && voice.hasModel &&
+        if (voice.listen && voice.engine != null && voice.canListen &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         ) listenNow()
         if (voice.answer) voice.openMouth()

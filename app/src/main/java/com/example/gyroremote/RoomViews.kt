@@ -124,6 +124,12 @@ class RoomOverlay(context: Context) : View(context) {
     private val finger = ArrayList<Pair<Float, Float>>()
     private var held = -1
 
+    /** Кут периметра, який тягнемо або вибрали. */
+    private var corner = -1
+    var picked: Vec? = null
+    var onPick: (Vec?) -> Unit = {}
+    var onLoopMoved: () -> Unit = {}
+
     fun show(tracker: RoomTracker, target: MapPoint?, seen: Collection<MarkerSight>, eye: Eye?) {
         this.tracker = tracker
         this.target = target
@@ -230,13 +236,28 @@ class RoomOverlay(context: Context) : View(context) {
             Edit.LOOP -> when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     finger.clear()
-                    finger += event.x to event.y
+                    val t = tracker
+                    val floor = t?.floorY
+                    corner = t?.loop?.indices?.mapNotNull { i ->
+                        project(t.toWorld(t.loop[i].let { if (floor == null) it else Vec(it.x, floor, it.z) }))?.let { (x, y) -> i to hypot(x - event.x, y - event.y) }
+                    }?.filter { it.second < 28 * d }?.minByOrNull { it.second }?.first ?: -1
+                    if (corner >= 0 && t != null) onPick(t.loop[corner]) else finger += event.x to event.y
                 }
-                MotionEvent.ACTION_MOVE -> {
+                MotionEvent.ACTION_MOVE -> if (corner >= 0) {
+                    val t = tracker
+                    val at = floorAt(event.x, event.y)
+                    if (t != null && at != null && corner < t.loop.size) {
+                        t.loop[corner] = at
+                        onPick(at)
+                    }
+                } else {
                     val (x, y) = finger.lastOrNull() ?: return true
                     if (hypot(event.x - x, event.y - y) > 8 * d) finger += event.x to event.y
                 }
-                MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP -> if (corner >= 0) {
+                    corner = -1
+                    onLoopMoved()
+                } else {
                     val touched = finger.mapNotNull { (x, y) -> floorAt(x, y) }
                     finger.clear()
                     onFloor(touched)
@@ -393,6 +414,11 @@ class RoomOverlay(context: Context) : View(context) {
                 c.drawCircle(x, y, 8 * d, fill)
                 fill.color = LINE
                 c.drawCircle(x, y, 6 * d, fill)
+                if (p == picked) {
+                    stroke.color = ORANGE
+                    stroke.strokeWidth = 3 * d
+                    c.drawCircle(x, y, 15 * d, stroke)
+                }
             }
             if (finger.size > 1) {
                 path.reset()
@@ -540,14 +566,27 @@ class RoomMapView(context: Context) : View(context) {
     var editing = false
     var onEdited: () -> Unit = {}
 
+    /** Вибраний кут периметра: його можна прибрати. */
+    var picked: Vec? = null
+    var onPick: (Vec?) -> Unit = {}
+
     private var held = -1
     private var moved = false
+    private var downX = 0f
+    private var downY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var fingers = false                              // був другий палець: це масштаб, а не точка
     private var scale = 1f
     private var midX = 0.0
     private var midZ = 0.0
+    private var fixed = false                                // велика карта не їздить сама під пальцем
 
+    private val big get() = width > 260 * d
     private fun sx(x: Double) = width / 2f + ((x - midX) * scale).toFloat()
     private fun sy(z: Double) = height / 2f + ((z - midZ) * scale).toFloat()
+    private fun mx(x: Float) = (x - width / 2f) / scale + midX
+    private fun mz(y: Float) = (y - height / 2f) / scale + midZ
 
     fun show(tracker: RoomTracker, target: MapPoint?) {
         this.tracker = tracker
@@ -555,75 +594,158 @@ class RoomMapView(context: Context) : View(context) {
         invalidate()
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val t = tracker
-        if (!editing && !lines || t == null || width < 260 * d || !t.located) return super.onTouchEvent(event)
-        val at = Vec((event.x - width / 2f) / scale + midX, t.floorY ?: 0.0, (event.y - height / 2f) / scale + midZ)
-        if (lines) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    from = at
-                    to = at
-                }
-                MotionEvent.ACTION_MOVE -> to = at
-                MotionEvent.ACTION_UP -> {
-                    val a = from
-                    from = null
-                    if (a != null) onLine(
-                        if (upright) Edge(at, at + Vec(0.0, 1.2, 0.0), true)
-                        else if (a.floorDistance(at) < 0.15) null else Edge(a, at, false, toward(a, at, t.position))
-                    )
-                }
-                MotionEvent.ACTION_CANCEL -> from = null
-            }
-            invalidate()
+    override fun onSizeChanged(w: Int, h: Int, oldW: Int, oldH: Int) {
+        fixed = false
+    }
+
+    /** Зближує карту, лишаючи на місці точку під пальцями. */
+    private fun zoom(k: Float, x: Float, y: Float) {
+        val px = mx(x)
+        val pz = mz(y)
+        scale = (scale * k).coerceIn(8 * d, 400 * d)
+        midX = px - (x - width / 2f) / scale
+        midZ = pz - (y - height / 2f) / scale
+        fixed = true
+    }
+
+    private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        private var fx = 0f
+        private var fy = 0f
+        override fun onScaleBegin(g: ScaleGestureDetector): Boolean {
+            fx = g.focusX
+            fy = g.focusY
             return true
         }
+
+        override fun onScale(g: ScaleGestureDetector): Boolean {
+            midX -= (g.focusX - fx) / scale
+            midZ -= (g.focusY - fy) / scale
+            fx = g.focusX
+            fy = g.focusY
+            zoom(g.scaleFactor, fx, fy)
+            return true
+        }
+    }).apply { isQuickScaleEnabled = false }
+
+    /** Кнопки просто на карті: ближче, далі, показати все. */
+    private val keys = listOf("⤢", "−", "+")
+    private fun keyX() = width - 28 * d
+    private fun keyY(i: Int) = height - (30 + 50 * i) * d
+    private fun key(x: Float, y: Float) = keys.indices.firstOrNull { Math.hypot((x - keyX()).toDouble(), (y - keyY(it)).toDouble()) < 26 * d }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val t = tracker
+        if (t == null || !big || !t.located) return super.onTouchEvent(event)
+        pinch.onTouchEvent(event)
+        val at = Vec(mx(event.x), t.floorY ?: 0.0, mz(event.y))
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                fingers = false
                 moved = false
-                held = t.loop.indices.minByOrNull { t.loop[it].floorDistance(at) }
-                    ?.takeIf { t.loop[it].floorDistance(at) * scale < 26 * d } ?: -1
-            }
-            MotionEvent.ACTION_MOVE -> {
-                moved = true
-                if (held >= 0) t.loop[held] = at
-            }
-            MotionEvent.ACTION_UP -> {
-                if (held < 0 && !moved) t.loop += at          // торкнулись порожнього місця - новий кут
                 held = -1
-                onEdited()
+                from = null
+                downX = event.x
+                downY = event.y
+                lastX = event.x
+                lastY = event.y
+                when (key(event.x, event.y)) {
+                    0 -> fixed = false
+                    1 -> zoom(0.7f, width / 2f, height / 2f)
+                    2 -> zoom(1.4f, width / 2f, height / 2f)
+                    else -> {
+                        if (lines) {
+                            from = at
+                            to = at
+                        } else if (editing) {
+                            held = t.loop.indices.minByOrNull { t.loop[it].floorDistance(at) }?.takeIf { t.loop[it].floorDistance(at) * scale < 28 * d } ?: -1
+                            if (held >= 0) onPick(t.loop[held])
+                        }
+                        invalidate()
+                        return true
+                    }
+                }
+                fingers = true                               // натиснули кнопку карти: далі цей дотик ні на що не впливає
             }
-            MotionEvent.ACTION_CANCEL -> held = -1
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                fingers = true
+                held = -1
+                from = null
+            }
+            MotionEvent.ACTION_MOVE -> if (!fingers) {
+                if (Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) > 8 * d) moved = true
+                if (from != null) to = at
+                else if (moved && held >= 0 && held < t.loop.size) {
+                    t.loop[held] = at
+                    onPick(at)
+                } else if (moved) {                          // порожнє місце: возимо карту
+                    midX -= (event.x - lastX) / scale
+                    midZ -= (event.y - lastY) / scale
+                    fixed = true
+                }
+                lastX = event.x
+                lastY = event.y
+            }
+            MotionEvent.ACTION_UP -> if (!fingers) {
+                val a = from
+                from = null
+                if (a != null) onLine(
+                    if (upright) Edge(at, at + Vec(0.0, 1.2, 0.0), true)
+                    else if (a.floorDistance(at) < 0.15) null else Edge(a, at, false, toward(a, at, t.position))
+                ) else if (held >= 0) {
+                    if (moved) onEdited()
+                } else if (!moved && editing) {
+                    t.loop.add(Loop.place(t.loop, at), at)   // новий кут стає між найближчими сусідами
+                    onPick(at)
+                    onEdited()
+                } else if (!moved) performClick()
+                held = -1
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                held = -1
+                from = null
+            }
         }
         invalidate()
         return true
     }
 
+    /** Масштаб, у який влізає все відоме. */
+    private fun fit(t: RoomTracker) {
+        val all = ArrayList<Vec>()
+        t.markers.values.forEach { all += it.pos }
+        t.points.forEach { all += it.pos }
+        all += t.loop
+        for (e in t.edges) {
+            all += e.a
+            all += e.b
+        }
+        planAt?.let {
+            all += it.from
+            all += it.to
+        } ?: run { all += t.path }
+        all += t.position
+        val minX = all.minOf { it.x }
+        val maxX = all.maxOf { it.x }
+        val minZ = all.minOf { it.z }
+        val maxZ = all.maxOf { it.z }
+        val edge = (if (big) 40 else 14) * d
+        scale = min((width - 2 * edge) / max(1.0, maxX - minX), (height - 2 * edge) / max(1.0, maxZ - minZ)).toFloat()
+        midX = (minX + maxX) / 2
+        midZ = (minZ + maxZ) / 2
+    }
+
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(0xD0151515.toInt())
         val t = tracker ?: return
-        val big = width > 260 * d
         text.textSize = (if (big) 14 else 10) * d
         if (!t.located) {
             canvas.drawText("Покажи мітку", 8 * d, height / 2f, text)
             return
         }
         val me = t.position
-        if (held < 0 && from == null) {                  // поки тягнемо кут, карта стоїть на місці
-            val grid = planAt?.let { listOf(Vec(it.x0, 0.0, it.z0), Vec(it.x0 + it.w * it.step, 0.0, it.z0 + it.h * it.step)) } ?: emptyList()
-            val all = t.markers.values.map { it.pos } + t.points.map { it.pos } + t.path + t.loop + t.edges.flatMap { listOf(it.a, it.b) } + grid + me
-            val minX = all.minOf { it.x }
-            val maxX = all.maxOf { it.x }
-            val minZ = all.minOf { it.z }
-            val maxZ = all.maxOf { it.z }
-            val edge = (if (editing) 44 else 22) * d
-            scale = min(
-                (width - 2 * edge) / max(2.0, maxX - minX),
-                (height - 2 * edge) / max(2.0, maxZ - minZ)
-            ).toFloat()
-            midX = (minX + maxX) / 2
-            midZ = (minZ + maxZ) / 2
+        if (!big || !fixed) {
+            fit(t)
+            fixed = big
         }
 
         val p0 = planAt
@@ -635,6 +757,20 @@ class RoomMapView(context: Context) : View(context) {
         }
         line.color = 0xFF5A5A5A.toInt()
         line.strokeWidth = d
+        if (big && scale > 110 * d) {                        // зблизька - дрібна сітка по 25 см
+            line.color = 0xFF3A3A3A.toInt()
+            var q = Math.floor((midX - width / 2.0 / scale) * 4) / 4
+            while (sx(q) < width) {
+                canvas.drawLine(sx(q), 0f, sx(q), height.toFloat(), line)
+                q += 0.25
+            }
+            q = Math.floor((midZ - height / 2.0 / scale) * 4) / 4
+            while (sy(q) < height) {
+                canvas.drawLine(0f, sy(q), width.toFloat(), sy(q), line)
+                q += 0.25
+            }
+            line.color = 0xFF5A5A5A.toInt()
+        }
         var gx = Math.floor(midX - width / 2.0 / scale)
         while (sx(gx) < width) {
             canvas.drawLine(sx(gx), 0f, sx(gx), height.toFloat(), line)
@@ -686,6 +822,11 @@ class RoomMapView(context: Context) : View(context) {
             canvas.drawCircle(sx(p.x), sy(p.z), (if (big) 9 else 4) * d, fill)
             fill.color = LINE
             canvas.drawCircle(sx(p.x), sy(p.z), (if (big) 7 else 3) * d, fill)
+            if (p == picked) {
+                line.color = ORANGE
+                line.strokeWidth = 3 * d
+                canvas.drawCircle(sx(p.x), sy(p.z), 15 * d, line)
+            }
         }
         target?.let {
             line.color = ORANGE
@@ -726,6 +867,13 @@ class RoomMapView(context: Context) : View(context) {
             val y = height / 2f + (Math.cos(n) * (height / 2f - 12 * d)).toFloat()
             canvas.drawText("Пн", x - 8 * d, y + 5 * d, text)
         }
-        if (big) canvas.drawText("Клітинка 1 м", 8 * d, height - 8 * d, text)
+        if (!big) return
+        canvas.drawText(if (scale > 110 * d) "Клітинка 1 м, дрібна 25 см" else "Клітинка 1 м", 8 * d, height - 8 * d, text)
+        for (i in keys.indices) {
+            fill.color = 0xE0303840.toInt()
+            canvas.drawCircle(keyX(), keyY(i), 20 * d, fill)
+            text.textSize = 22 * d
+            canvas.drawText(keys[i], keyX() - text.measureText(keys[i]) / 2, keyY(i) + 8 * d, text)
+        }
     }
 }

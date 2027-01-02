@@ -100,7 +100,7 @@ class Scan(size: Double = 0.05) {
         const val MIN_FRAMES = 3
         const val FAR = 3.3
         const val SURE = 110                        // з 255: цій точці глибини віримо
-        const val WAVE = 0.022f                     // хвиля штори більша, похибка стіни менша
+        const val WAVE = 0.026f                     // хвиля штори більша, похибка стіни менша
         const val TALL = 1.3                        // вертикальне, що сягає вище, - стіна
         private const val OFFSET = 1 shl 20
         private const val OLD = 0x474E3031          // "GN01": версії 3.0 і 3.1, кубики 10 см
@@ -541,6 +541,25 @@ class Scan(size: Double = 0.05) {
 
     /** Найвища вертикальна точка в кожному стовпчику 10 на 10 см: так відрізняємо стіну від меблів. */
     private class Columns {
+        private val flats = HashMap<Long, ArrayList<Float>>()
+
+        /** Горизонтальна поверхня над підлогою: стільниця, сидіння. */
+        fun addFlat(x: Double, y: Double, z: Double) {
+            flats.getOrPut(key(x, z)) { ArrayList(2) } += y.toFloat()
+        }
+
+        fun height(x: Double, z: Double, floor: Double) = (top[key(x, z)]?.get(0) ?: -1e9f) - floor
+
+        /** Чи починається за верхнім краєм рівна поверхня: тоді це бік меблів, а не стіна. */
+        fun furniture(x: Double, z: Double, nx: Double, nz: Double): Boolean {
+            val edge = top[key(x, z)]?.get(0) ?: return false
+            for (k in 1..7) {
+                val list = flats[key(x - nx * k * 0.05, z - nz * k * 0.05)] ?: continue
+                if (list.any { abs(it - edge) < 0.2f }) return true
+            }
+            return false
+        }
+
         private val top = HashMap<Long, FloatArray>()
         private fun key(x: Double, z: Double) = floor(x / 0.1).toLong() * 1_000_003L + floor(z / 0.1).toLong()
         fun add(x: Double, y: Double, z: Double) {
@@ -644,7 +663,7 @@ class Scan(size: Double = 0.05) {
             sy[i] = y / len
             sz[i] = z / len
             level[i] = sum / weight
-            smooth[i] = firm[i] > 0.7f && (beside < 3 || same > beside * 0.35) && (a == 1 || waves(i, a, axis, solid) < WAVE)
+            smooth[i] = firm[i] > 0.62f && (beside < 3 || same > beside * 0.3) && (a == 1 || waves(i, a, axis, solid) < WAVE)
         }
 
         // мітка-щуп точніша за глибину: її поверхня заступає все, що ближче 7 см
@@ -665,6 +684,9 @@ class Scan(size: Double = 0.05) {
         for (i in 0 until n) if (shown[i] && solid[i] && abs(sy[i]) < 0.42f) {
             columns.add(c.at[i * 3].toDouble(), c.at[i * 3 + 1].toDouble(), c.at[i * 3 + 2].toDouble())
         }
+        for (i in 0 until n) if (shown[i] && solid[i] && sy[i] > 0.85f && level[i] - floor > 0.15) {
+            columns.addFlat(c.at[i * 3].toDouble(), level[i].toDouble(), c.at[i * 3 + 2].toDouble())
+        }
         for (i in 0 until guess.n) if ((guess.hits[i] >= 2 || guess.frames[i] > 0) && abs(guess.dir[i * 3 + 1]) < 0.42f) {
             columns.add(guess.at[i * 3].toDouble(), guess.at[i * 3 + 1].toDouble(), guess.at[i * 3 + 2].toDouble())
         }
@@ -679,18 +701,24 @@ class Scan(size: Double = 0.05) {
         }
         findRound(kind, sx, sy, sz)
         calm(kind)
+        calmFloor(kind, level, floor)
+        ground.clear()
+        dim.clear()
 
         for (i in 0 until n) {
             if (!shown[i]) continue
             val k = KINDS[kind[i].toInt()]
             val a = axis[i].toInt()
             val main = if (a == 0) sx[i] else if (a == 1) sy[i] else sz[i]
-            if (k != Kind.ROUND && k != Kind.SLOPE && k != Kind.UNEVEN && abs(main) > 0.9f) {
+            if (floorY != null && a == 1 && main > 0 && (k == Kind.FLOOR || k == Kind.UNKNOWN && abs(level[i] - floor) < 0.1)) {
+                (if (k == Kind.FLOOR) ground else dim) += under(c.key[i])
+            } else if (k != Kind.ROUND && k != Kind.SLOPE && k != Kind.UNEVEN && abs(main) > 0.9f) {
                 // рівне ставимо рівними рядами, як плитку
                 row(out, c.key[i], a, level[i].toDouble(), if (main > 0) 1.0 else -1.0, k)
             } else tile(out, c.at[i * 3].toDouble(), c.at[i * 3 + 1].toDouble(), c.at[i * 3 + 2].toDouble(), sx[i].toDouble(), sy[i].toDouble(), sz[i].toDouble(), k, size * 0.47)
         }
         addGuesses(out, solid, nx, ny, nz, reach, floor, columns)
+        layFloor(out, floor)
         addPatches(out, floor)
         return out
     }
@@ -741,6 +769,53 @@ class Scan(size: Double = 0.05) {
         val vh = hh - sh * sh / n
         val cov = th - st * sh / n
         return if (vt < 1e-6f) -1f else sqrt(max(0f, vh - cov * cov / vt) / n)
+    }
+
+    /** Стовпчики кубиків, де є підлога, і де лише здогадуємось. */
+    private val ground = HashSet<Long>()
+    private val dim = HashSet<Long>()
+    private fun under(key: Long) = key and ((((1L shl 21) - 1) shl 21).inv())
+
+    /** Квадратики на 10-20 см над підлогою серед самої підлоги - похибка глибини, а не речі. */
+    private fun calmFloor(kind: ByteArray, level: FloatArray, floor: Double) {
+        val c = cells
+        val old = kind.copyOf()
+        for (i in 0 until c.n) {
+            if (old[i].toInt() != Kind.LOW.ordinal || level[i] - floor > 0.2) continue
+            var flat = 0
+            var all = 0
+            for (dx in -2..2) for (dz in -2..2) {
+                if (dx == 0 && dz == 0) continue
+                var found = -1
+                for (dy in 0 downTo -4) {
+                    val j = c.find(c.key[i] + dx * DX + dy * DY + dz * DZ)
+                    if (j >= 0 && old[j] >= 0 && (old[j].toInt() == Kind.FLOOR.ordinal || found < 0 && old[j].toInt() == Kind.LOW.ordinal)) found = old[j].toInt()
+                }
+                if (found < 0) continue
+                all++
+                if (found == Kind.FLOOR.ordinal) flat++
+            }
+            if (flat >= 4 && flat >= all * 0.35) kind[i] = Kind.FLOOR.ordinal.toByte()
+        }
+    }
+
+    /** Підлогу кладемо рівно, на одній висоті, й закриваємо дрібні дірки. */
+    private fun layFloor(out: Tiles, floor: Double) {
+        fun near(k: Long): Int {
+            var n = 0
+            for (dx in -1..1) for (dz in -1..1) if ((dx != 0 || dz != 0) && (k + dx * DX + dz * DZ) in ground) n++
+            return n
+        }
+        repeat(3) {
+            val holes = HashSet<Long>()
+            for (k in ground) for (dx in -1..1) for (dz in -1..1) {
+                val q = k + dx * DX + dz * DZ
+                if (q !in ground && near(q) >= 5) holes += q
+            }
+            ground += holes
+        }
+        for (k in ground) row(out, k, 1, floor, 1.0, Kind.FLOOR)
+        for (k in dim) if (k !in ground) row(out, k, 1, floor, 1.0, Kind.UNKNOWN)
     }
 
     private fun tile(out: Tiles, x: Double, y: Double, z: Double, nx: Double, ny: Double, nz: Double, k: Kind, half: Double) {
@@ -797,7 +872,10 @@ class Scan(size: Double = 0.05) {
         if (!smooth) return Kind.UNEVEN
         // стовпчик міг потрапити на дірку: тоді питаємо обох сусідів уздовж поверхні
         fun tall(s: Int) = columns.tall(x + nz * s * 0.1, z - nx * s * 0.1, floor, size)
-        return if (tall(0) || tall(1) && tall(-1)) Kind.WALL else Kind.SIDE
+        if (tall(0) || tall(1) && tall(-1)) return Kind.WALL
+        // стіну часто сканують лише до пояса: відрізняємо її від меблів за тим, що за краєм нічого нема
+        if (columns.furniture(x, z, nx.toDouble(), nz.toDouble())) return Kind.SIDE
+        return if (columns.height(x, z, floor) > 0.6) Kind.WALL else Kind.SIDE
     }
 
     /**
@@ -896,7 +974,8 @@ class Scan(size: Double = 0.05) {
             val k = old[i].toInt()
             if (k < Kind.WALL.ordinal || k == Kind.UNKNOWN.ordinal) continue
             val slope = k == Kind.SLOPE.ordinal
-            val wide = if (slope || k == Kind.UNEVEN.ordinal) 2 else 1
+            val uneven = k == Kind.UNEVEN.ordinal
+            val wide = if (slope || uneven) 2 else 1
             count.fill(0)
             var all = 0
             for (dx in -wide..wide) for (dy in -wide..wide) for (dz in -wide..wide) {
@@ -906,7 +985,7 @@ class Scan(size: Double = 0.05) {
                 all++
             }
             // вузька похила смужка в кожному кутку - це лише стик підлоги зі стіною
-            if (all < 3 || count[k] >= all * if (wide == 2) 0.4 else 0.2) continue
+            if (all < 3 || count[k] >= all * if (uneven) 0.5 else if (slope) 0.4 else 0.2) continue
             val first = if (slope) 0 else Kind.WALL.ordinal
             val best = (first until Kind.UNKNOWN.ordinal).maxByOrNull { count[it] } ?: continue
             if (count[best] > 0) kind[i] = best.toByte()
@@ -994,7 +1073,8 @@ class Scan(size: Double = 0.05) {
             val pz = g.at[i * 3 + 2].toDouble()
             val k = if (withDepth && !trusted && g.hits[i] < 2 && around < 3) Kind.UNKNOWN else name(x, y, z, px, py, pz, true, floor, columns)
             val main = if (a == 0) x else if (a == 1) y else z
-            if (abs(main) > 0.97f) row(out, g.key[i], a, g.at[i * 3 + a].toDouble(), if (main > 0) 1.0 else -1.0, k)
+            if (floorY != null && a == 1 && main > 0.97f && abs(py - floor) < 0.1) (if (k == Kind.FLOOR) ground else dim) += under(g.key[i])
+            else if (abs(main) > 0.97f) row(out, g.key[i], a, g.at[i * 3 + a].toDouble(), if (main > 0) 1.0 else -1.0, k)
             else tile(out, px, py, pz, x.toDouble(), y.toDouble(), z.toDouble(), k, size * 0.47)
         }
     }
@@ -1028,7 +1108,11 @@ class Scan(size: Double = 0.05) {
     )
 
     /** Сітка згори: кольори 5 см на піксель, x0 і z0 - лівий верхній кут на карті. */
-    class Plan(val colors: IntArray, val w: Int, val h: Int, val x0: Double, val z0: Double, val step: Double)
+    class Plan(
+        val colors: IntArray, val w: Int, val h: Int, val x0: Double, val z0: Double, val step: Double,
+        /** Прямокутник без невідомого: під нього підганяємо масштаб карти. */
+        val from: Vec, val to: Vec
+    )
 
     private fun plan(t: Tiles): Plan {
         var x0 = 1e9
@@ -1041,7 +1125,18 @@ class Scan(size: Double = 0.05) {
             z0 = min(z0, t.at[i * 3 + 2].toDouble())
             z1 = max(z1, t.at[i * 3 + 2].toDouble())
         }
-        if (t.n == 0) return Plan(IntArray(1), 1, 1, 0.0, 0.0, 0.05)
+        if (t.n == 0) return Plan(IntArray(1), 1, 1, 0.0, 0.0, 0.05, Vec(0.0, 0.0, 0.0), Vec(0.0, 0.0, 0.0))
+        val xs = ArrayList<Double>()
+        val zs = ArrayList<Double>()
+        for (i in 0 until t.n) if (t.kindOf(i) != Kind.UNKNOWN) {
+            xs += t.at[i * 3].toDouble()
+            zs += t.at[i * 3 + 2].toDouble()
+        }
+        xs.sort()
+        zs.sort()
+        // крайні пів відсотка - випадкові квадратики
+        fun low(a: List<Double>, d: Double) = a.getOrElse(a.size / 200) { d }
+        fun high(a: List<Double>, d: Double) = a.getOrElse(a.size - 1 - a.size / 200) { d }
         // величезну карту малюємо грубіше, щоб картинка влізла в пам'ять
         val step = max(0.05, max(x1 - x0, z1 - z0) / 600)
         val w = ((x1 - x0) / step).toInt() + 1
@@ -1075,7 +1170,7 @@ class Scan(size: Double = 0.05) {
             }
             if (n >= 5) full[z * w + x] = out[best]
         }
-        return Plan(full, w, h, x0, z0, step)
+        return Plan(full, w, h, x0, z0, step, Vec(low(xs, x0), 0.0, low(zs, z0)), Vec(high(xs, x1), 0.0, high(zs, z1)))
     }
 
     /** Сітка для екрана: квадратики вирівняно вздовж ліній на share. */

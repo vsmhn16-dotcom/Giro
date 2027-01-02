@@ -77,7 +77,7 @@ class PermissionsActivity : AppCompatActivity() {
         items += Item("Камера", "бачити кімнату й мітки", granted(Manifest.permission.CAMERA), "Дозволити") {
             ask.launch(arrayOf(Manifest.permission.CAMERA))
         }
-        items += Item("Мікрофон", "голосові команди. Звук не виходить за межі телефона", granted(Manifest.permission.RECORD_AUDIO), "Дозволити") {
+        items += Item("Мікрофон", "голосові команди. З Vosk звук не виходить за межі телефона, з Google іде на його сервери", granted(Manifest.permission.RECORD_AUDIO), "Дозволити") {
             ask.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
         }
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {

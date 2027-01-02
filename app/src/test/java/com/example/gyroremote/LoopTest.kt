@@ -176,4 +176,48 @@ class LoopTest {
         d.start { p.driveTo(Vec(0.0, 1.0, 4.0), 0) }
         assertTrue(d.tick(100, true, false, null) == null && !p.active && !d.holding)
     }
+
+    /** Точки ставлять у будь-якому порядку - периметр усе одно виходить без перехресть. */
+    @Test
+    fun pointsInAnyOrder() {
+        val rnd = java.util.Random(5)
+        repeat(200) {
+            val p = ArrayList<Vec>()
+            repeat(4 + rnd.nextInt(9)) {
+                val q = Vec(rnd.nextDouble() * 5, 0.0, rnd.nextDouble() * 3)
+                p.add(Loop.place(p, q), q)
+                val u = Loop.untangle(p)
+                assertEquals(p.toSet(), u.toSet())
+                p.clear()
+                p += u
+                assertTrue("перетин", p.size < 4 || !Loop.crosses(p))
+            }
+        }
+        // новий кут посеред сторони стає між її кінцями
+        val box = listOf(Vec(0.0, 0.0, 0.0), Vec(4.0, 0.0, 0.0), Vec(4.0, 0.0, 3.0), Vec(0.0, 0.0, 3.0))
+        assertEquals(2, Loop.place(box, Vec(4.2, 0.0, 1.5)))
+        assertEquals(4, Loop.place(box, Vec(0.1, 0.0, 1.0)))
+    }
+
+    /** Периметр сам обходить кімнату, стіл і тумбу не зачіпає. */
+    @Test
+    fun outlineKeepsDistance() {
+        val made = ScanTest()
+        val s = Scan()
+        made.scan(s, 0, 300, false)
+        val m = s.mesh()
+        val line = Outline.of(s.tiles(), m.edges, m.floorY!!, 0.4)!!
+        val loop = Loop.of(line, true)!!
+        println("сам склав периметр: ${line.size} кутів, %.1f м".format(loop.length))
+        assertTrue(line.size in 4..16 && loop.length > 4)
+        for (k in 0..100) {
+            val p = made.room(loop.at(loop.length * k / 100))
+            assertTrue("$p", p.x in 0.3..3.7 && p.z in 0.3..2.7)
+            // найкоротша відстань до стільниці
+            val dx = maxOf(0.8 - p.x, 0.0, p.x - 1.8)
+            val dz = maxOf(1.7 - p.z, 0.0, p.z - 2.4)
+            assertTrue("стіл $p", kotlin.math.hypot(dx, dz) > 0.3)
+            assertTrue("ваза $p", kotlin.math.hypot(p.x - 3.0, p.z - 2.0) > 0.45)
+        }
+    }
 }

@@ -32,11 +32,11 @@ object Commands {
     private val PHRASES: List<Pair<String, Ask>> = listOf(
         "продовжуй" to Ask.RESUME, "їдь далі" to Ask.RESUME,
         "скасуй" to Ask.CANCEL,
-        "вперед" to Ask.FORWARD, "їдь вперед" to Ask.FORWARD,
+        "вперед" to Ask.FORWARD, "їдь вперед" to Ask.FORWARD, "уперед" to Ask.FORWARD, "їдь прямо" to Ask.FORWARD, "прямо" to Ask.FORWARD,
         "назад" to Ask.BACK, "їдь назад" to Ask.BACK,
-        "ліворуч" to Ask.LEFT, "наліво" to Ask.LEFT, "поверни ліворуч" to Ask.LEFT,
-        "праворуч" to Ask.RIGHT, "направо" to Ask.RIGHT, "поверни праворуч" to Ask.RIGHT,
-        "розвернись" to Ask.AROUND,
+        "ліворуч" to Ask.LEFT, "наліво" to Ask.LEFT, "поверни ліворуч" to Ask.LEFT, "повернись ліворуч" to Ask.LEFT, "поверни наліво" to Ask.LEFT,
+        "праворуч" to Ask.RIGHT, "направо" to Ask.RIGHT, "поверни праворуч" to Ask.RIGHT, "повернись праворуч" to Ask.RIGHT, "поверни направо" to Ask.RIGHT,
+        "розвернись" to Ask.AROUND, "розвернися" to Ask.AROUND,
         "повільніше" to Ask.SLOWER, "швидше" to Ask.FASTER,
         "їдь на базу" to Ask.GO_BASE, "додому" to Ask.GO_BASE,
         "запам'ятай точку" to Ask.SAVE_POINT, "нова точка" to Ask.SAVE_POINT,
@@ -60,8 +60,29 @@ object Commands {
 
     private fun hourPhrase(h: Int) = "повернись на ${HOURS[h - 1]} " + if (h == 1) "годину" else if (h in 2..4) "години" else "годин"
 
-    fun clean(s: String) = s.lowercase().replace(Regex("[’ʼ`‘]"), "'").replace(Regex("[^а-щьюяєіїґ' ]"), " ")
+    fun clean(s: String) = digits(s.lowercase()).replace(Regex("[’ʼ`‘]"), "'").replace(Regex("[^а-щьюяєіїґ' ]"), " ")
         .replace(Regex(" +"), " ").trim()
+
+    /** Google пише числа цифрами: «на 3 години», «3:00», «2 кола». Повертаємо їх словами. */
+    private fun digits(s: String): String {
+        if (s.none { it.isDigit() }) return s
+        return s.replace(Regex("(\\d{1,2}):00")) { it.groupValues[1] + " години" }
+            .replace(Regex("(\\d{1,2})(\\s*)(\\p{L}*)")) { m ->
+                val n = m.groupValues[1].toInt()
+                val next = m.groupValues[3]
+                val word = when {
+                    next.startsWith("годин") -> HOURS.getOrNull(n - 1)
+                    next.startsWith("кол") || next.startsWith("кіл") -> LAPS.firstOrNull { it.second == n }?.first?.substringBefore(' ')
+                    else -> MALE.getOrNull(n)
+                }
+                (word ?: "") + " " + next
+            }
+    }
+
+    /** Чи це звертання до робота: «Степане», «Степану» і слово з однією хибною літерою теж рахуються. */
+    fun isName(word: String, names: List<String>) = names.map(::clean).any { n ->
+        word == n || n.length >= 4 && (word.startsWith(n) && word.length <= n.length + 1 && word != "робота" || word.length >= 4 && word[0] == n[0] && far(word, n) <= 1 && word != "робота")
+    }
 
     // ==================== Назви точок ====================
 
@@ -139,7 +160,7 @@ object Commands {
         if (words.any { it in STOP_WORDS }) return Heard(Ask.STOP)
         if (words == listOf("так")) return Heard(Ask.YES)
         if (words == listOf("ні")) return Heard(Ask.NO)
-        val at = words.indexOfLast { it in names.map(::clean) }
+        val at = words.indexOfLast { isName(it, names) }
         if (at < 0 && needName) return null
         val said = words.drop(at + 1).joinToString(" ")
         if (said.isEmpty()) return if (at >= 0) Heard(Ask.HELLO) else null
@@ -158,7 +179,7 @@ object Commands {
             val side = if (said.contains("проти")) false else if (said.contains("за годинник")) true else null
             return Heard(Ask.LOOP, number = n, clockwise = side)
         }
-        for (h in 1..12) if (said == hourPhrase(h)) return Heard(Ask.TURN_CLOCK, number = h)
+        for (h in 12 downTo 1) if (Regex("(повернись|поверни|повернися) на ${HOURS[h - 1]} годин.*").matches(said)) return Heard(Ask.TURN_CLOCK, number = h)
         // недочув одну-дві літери - ще зрозуміємо, більше - ні
         val best = PHRASES.minByOrNull { far(it.first, said) } ?: return null
         val limit = if (best.first.length < 8) 1 else 2

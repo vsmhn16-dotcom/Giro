@@ -18,6 +18,7 @@ class ScanTest {
     private val w = 160
     private val h = 90
     private val f = 118.0
+    private val waves = 0.012
     private val tilt = 0.5                                    // кімната повернута відносно карти
     private val frame = MapFrame(0.0, Vec(0.0, 0.0, 0.0))
 
@@ -92,9 +93,11 @@ class ScanTest {
             val depth = ShortArray(w * h)
             val sure = ByteArray(w * h) { -1 }
             val drift = 1 + rnd.nextGaussian() * 0.008               // увесь знімок трохи ближче чи далі
+            val a = rnd.nextDouble() * 6                            // і хвилі, як у справжньої камери
+            val b = rnd.nextDouble() * 6
             for (v in 0 until h) for (u in 0 until w) {
                 val d = room(pose.direction(Vec((u - 80) / f, (v - 45) / f, 1.0)))
-                val z = ray(eye, d, person) * drift * (1 + rnd.nextGaussian() * 0.004)
+                val z = ray(eye, d, person) * drift * (1 + rnd.nextGaussian() * 0.004 + waves * sin(u * 0.11 + a) * sin(v * 0.13 + b))
                 val i = v * w + u
                 depth[i] = if (z > 8) 0 else (z * 1000).toInt().toShort()
                 if (rnd.nextInt(60) == 0) depth[i] = (300 + rnd.nextInt(2500)).toShort()            // хибні точки
@@ -138,7 +141,8 @@ class ScanTest {
         for (k in listOf(Scan.Kind.FLOOR, Scan.Kind.TABLE, Scan.Kind.LOW, Scan.Kind.SIDE, Scan.Kind.WALL, Scan.Kind.ROUND) + if (waves) listOf(Scan.Kind.UNEVEN) else emptyList()) {
             val c = all[k] ?: IntArray(2)
             val need = when (k) {
-                Scan.Kind.UNEVEN, Scan.Kind.SIDE -> 0.6
+                Scan.Kind.UNEVEN -> 0.3                          // штору плутаємо зі стіною радше, ніж стіну зі шторою
+                Scan.Kind.SIDE -> 0.6
                 Scan.Kind.ROUND -> 0.75
                 else -> 0.95
             }
@@ -197,7 +201,7 @@ class ScanTest {
     fun fineTiles() {
         val s = Scan(0.03)
         scan(s, 0, 260, false)
-        check(s.tiles(), "відразу по 3 см")
+        check(s.tiles(), "відразу по 3 см", false)
     }
 
     @Test

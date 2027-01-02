@@ -69,6 +69,8 @@ class RobotVoice(private val model: File) {
                     }
                     written += i
                 }
+                // коротке слово не заповнює буфер, а неповний телефон не починає грати: доливаємо тиші
+                if (t != null && my == order.get()) ShortArray(t.bufferSizeInFrames + 16).let { t.write(it, 0, it.size) }
                 // дочекатись, поки долунає те, що вже в черзі
                 val until = System.currentTimeMillis() + 3000
                 while (t != null && my == order.get() && t.playbackHeadPosition < written && System.currentTimeMillis() < until) Thread.sleep(30)
@@ -116,7 +118,7 @@ class RobotVoice(private val model: File) {
         return AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(maxOf(size, RATE / 2)).setTransferMode(AudioTrack.MODE_STREAM).build().apply {
+            .setBufferSizeInBytes(Spoken.buffer(size, RATE)).setTransferMode(AudioTrack.MODE_STREAM).build().apply {
                 setVolume(volume / 100f)
                 if (pitch != 100) try {
                     playbackParams = PlaybackParams().setPitch(pitch / 100f).setSpeed(1f)

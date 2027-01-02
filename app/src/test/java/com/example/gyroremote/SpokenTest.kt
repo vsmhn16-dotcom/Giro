@@ -32,4 +32,16 @@ class SpokenTest {
             for (p in s) assertTrue(p, p.all { it.isLetter() || it in " !',-.:;?—" } && Spoken.signs(p).size > 6)
         }
     }
+
+    /** Непарний буфер телефон відкидає: «Invalid audio buffer size». */
+    @Test
+    fun bufferIsEven() {
+        for (least in listOf(-2, 0, 3528, 7057, 22049, 22051, 30001)) {
+            val b = Spoken.buffer(least, rate)
+            assertEquals(0, b % 2)
+            assertTrue(b >= least && b >= rate)
+        }
+    }
+
+    private val rate = 22050
 }

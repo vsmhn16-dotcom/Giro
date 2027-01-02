@@ -78,6 +78,12 @@ object Spoken {
         return out
     }
 
+    /**
+     * Розмір звукового буфера в байтах: пів секунди, але не менше, ніж просить телефон. Обов'язково
+     * парний: один відлік - два байти, непарний буфер Android не приймає.
+     */
+    fun buffer(least: Int, rate: Int): Int = (maxOf(least, rate) + 1) / 2 * 2
+
     /** Номери знаків для моделі: між кожними двома - порожній. */
     fun signs(sentence: String): LongArray {
         val out = ArrayList<Long>()

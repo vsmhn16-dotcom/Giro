@@ -585,13 +585,17 @@ class Voice(private val context: Context) {
             if (piper == null) piper = RobotVoice(voiceFile).also { it.warm() }
             return
         }
+        openPhone()
+    }
+
+    private fun openPhone() {
         if (tts != null) return
         tts = TextToSpeech(context) { status ->
             main.post {
                 val t = tts ?: return@post
                 hasUkrainian = status == TextToSpeech.SUCCESS && t.setLanguage(Locale("uk", "UA")) >= TextToSpeech.LANG_AVAILABLE
                 ttsReady = status == TextToSpeech.SUCCESS
-                waiting?.let { say(it) }
+                waiting?.let { byPhone(it) }
                 waiting = null
             }
         }
@@ -625,14 +629,22 @@ class Voice(private val context: Context) {
             speakingUntil = System.currentTimeMillis() + 4000
             piper?.say(clean, w, rate, pitch, volume, { ms -> speakingUntil = maxOf(speakingUntil, System.currentTimeMillis()) + ms }) { problem ->
                 speakingUntil = System.currentTimeMillis() + TAIL_MS
-                if (problem != null) main.post { onState("Голос не заговорив: $problem") }
+                if (problem != null) main.post {
+                    onState("Голос не заговорив: $problem")
+                    byPhone(clean)                           // мовчати гірше, ніж говорити іншим голосом
+                }
             }
             return
         }
+        byPhone(text)
+    }
+
+    /** Голос самого телефона. */
+    private fun byPhone(text: String) {
         val t = tts
         if (t == null || !ttsReady) {
             waiting = text
-            openMouth()
+            openPhone()
             return
         }
         if (!hasUkrainian) return

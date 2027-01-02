@@ -177,6 +177,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private val coach = ScanCoach()
     private val probeFinder = ProbeFinder()
     private var probeCount = 0
+
+    // лінії кімнати й підгонка сітки під відео
+    private val watch = LineWatch()                          // лише потік worker
+    private var watchFrame: MapFrame? = null
+    private var watchTurn = 0
+    @Volatile private var adapt = true
+    @Volatile private var adapting = false
+    @Volatile private var linesNow = listOf<Edge>()
+    @Volatile private var fresh = mapOf<Edge, Int>()         // щойно намальовані: скільки разів ще уточнити
+    @Volatile private var freshUntil = 0L
+    @Volatile private var fitWanted = Fit()
+    private var fitShown = Fit()                             // лише потік GL
+    private var fitMs = 0L
+    @Volatile private var depthShot: DepthShot? = null
+    private lateinit var linesButton: View
     private var scanEye: Vec? = null
     private var scanTurn = 0.0
     private var lastFacesMs = 0L
@@ -278,6 +293,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         gridOnVideo = parkPrefs.getBoolean("grid", false)
         gridLoose = tracker.markers.isEmpty()
         overlay.probe = parkPrefs.getInt("probe", 0)
+        adapt = parkPrefs.getBoolean("adapt", true)
         loadGrid()
         refreshRoute()
         showToggles()
@@ -302,9 +318,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         overlay.buttons = dp(68 + 54 + 10)                   // дві смуги кнопок унизу
         overlay.onFloor = { onFloorTouched(it) }
         overlay.onPark = { savePark() }
+        overlay.onLine = { onLineDrawn(it) }
         overlay.onOrbit = { turn, lift, zoom -> moveOrbit(turn, lift, zoom) }
         map = RoomMapView(this)
         map.onEdited = { loopChanged() }
+        map.onLine = { onLineDrawn(it) }
         map.setOnClickListener {
             mapBig = !mapBig
             placeMap()
@@ -322,6 +340,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         root.addView(wideView, FrameLayout.LayoutParams(match, match))
         root.addView(overlay, FrameLayout.LayoutParams(match, match))
         root.addView(map)
+        linesButton = icon("✏️", "Лінії") { editLines() }
+        root.addView(linesButton, FrameLayout.LayoutParams(dp(64), dp(50), Gravity.END or Gravity.TOP).apply { setMargins(0, dp(100 + 120 + 4), dp(6), 0) })
         val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         top.addView(status, LinearLayout.LayoutParams(match, wrap))
         top.addView(confirm, LinearLayout.LayoutParams(dp(120), dp(64)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(8) })
@@ -433,6 +453,16 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val size = if (mapBig) minOf(m.widthPixels * 95 / 100, m.heightPixels * 55 / 100) else dp(120)
         map.layoutParams = FrameLayout.LayoutParams(size, size, if (mapBig) Gravity.CENTER else Gravity.END or Gravity.TOP)
             .apply { if (!mapBig) setMargins(0, dp(100), dp(6), 0) else bottomMargin = dp(60) }
+        showLinesButton()
+    }
+
+    private fun showLinesButton() {
+        // лежачи телефон низький: кнопка стає ліворуч від карти, а не під нею
+        val low = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        linesButton.layoutParams = (linesButton.layoutParams as FrameLayout.LayoutParams).apply {
+            setMargins(0, dp(if (low) 100 else 100 + 120 + 4), dp(if (low) 6 + 120 + 4 else 6), 0)
+        }
+        linesButton.visibility = if (!mapBig && lens == null && !scanning && overlay.edit == Edit.NONE) View.VISIBLE else View.GONE
     }
 
     // ==================== Мотори і СТОП ====================
@@ -947,6 +977,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     /** Кнопки редагування стають на місце звичайних, щоб відео не зменшувалось. */
     private fun showBar(edit: Boolean) {
+        showLinesButton()
         editBar.visibility = if (edit) View.VISIBLE else View.GONE
         mainBar.visibility = if (edit) View.GONE else View.VISIBLE
     }
@@ -956,6 +987,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         overlay.edit = Edit.NONE
         orbit = null
         map.editing = false
+        map.lines = false
         showBar(false)
         if (mapBig) {
             mapBig = false
@@ -968,8 +1000,15 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun loadGrid() {
         val file = store.grid
+        val all = tracker.edges.toList()
+        val share = parkPrefs.getInt("align", 0) / 100.0
+        fresh = emptyMap()
         worker.execute {
+            watch.reset()
+            fitWanted = Fit()
             scan.clear()
+            scan.setLines(all)
+            scan.share = share
             scan.resize(parkPrefs.getInt("gridMm", 50) / 1000.0)
             try {
                 if (file.isFile) scan.read(file.inputStream())
@@ -984,7 +1023,173 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun publishMesh() {
         val m = if (scan.empty) null else scan.mesh()
         mesh = m
-        runOnUiThread { scanText = if (m == null) "" else legend(m.areas) }
+        val b = m?.plan?.let { Bitmap.createBitmap(it.colors, it.w, it.h, Bitmap.Config.ARGB_8888) }
+        runOnUiThread {
+            scanText = if (m == null) "" else legend(m.areas)
+            map.showPlan(b, m?.plan)
+            refreshEdges()
+        }
+    }
+
+    // ==================== Лінії кімнати ====================
+
+    /** Які лінії зараз діють; усі краї підлоги ставимо на одну висоту, як у сітці. */
+    private fun refreshEdges() {
+        val m = mesh
+        val floor = m?.floorY ?: tracker.floorY
+        if (floor != null) for (e in tracker.edges) {
+            val up = floor - e.a.y
+            if (e.upright) {
+                e.a = Vec(e.a.x, floor, e.a.z)
+                e.b = Vec(e.b.x, maxOf(e.b.y, floor + 0.1), e.b.z)
+            } else if (abs(up) > 1e-6) {
+                e.a = Vec(e.a.x, floor, e.a.z)
+                e.b = Vec(e.b.x, floor, e.b.z)
+            }
+        }
+        linesNow = m?.edges ?: tracker.edges.toList()
+        overlay.edges = linesNow
+        map.edges = linesNow
+        overlay.invalidate()
+        map.invalidate()
+    }
+
+    /** Лінії змінились: перерахувати сітку з ними. */
+    private fun applyLines() {
+        store.save(tracker)
+        val all = tracker.edges.toList()
+        val share = parkPrefs.getInt("align", 0) / 100.0
+        refreshEdges()
+        worker.execute {
+            scan.setLines(all)
+            scan.share = share
+            publishMesh()
+        }
+    }
+
+    private fun editLines() {
+        if (lens != null) {
+            toast("Лінії малюються зі стандартною камерою. Перемкни 📷")
+            return
+        }
+        if (!ready()) return
+        closeEditor()
+        overlay.edit = Edit.LINES
+        map.lines = true
+        showLinesBar()
+        say(if (tracker.floorY == null) "Повільно поводи камерою по підлозі, щоб я її побачив" else "Веди пальцем уздовж краю підлоги. Лінія сама дотягнеться до кута")
+        showToggles()
+    }
+
+    private fun showLinesBar() {
+        editBar.removeAllViews()
+        fun tool(upright: Boolean) {
+            overlay.drawUpright = upright
+            map.upright = upright
+            showLinesBar()
+            say(if (upright) "Веди пальцем від підлоги вгору вздовж кута" else "Веди пальцем уздовж краю підлоги")
+        }
+        add(editBar, icon("➖", "Край підл.", if (!overlay.drawUpright) PICKED else OFF) { tool(false) })
+        add(editBar, icon("↕️", "Вертикаль", if (overlay.drawUpright) PICKED else OFF) { tool(true) })
+        add(editBar, icon("🔍", "На карті") {
+            mapBig = !mapBig
+            placeMap()
+        })
+        add(editBar, icon("📐", "Згладити") { askAlign() })
+        add(editBar, icon("↩️", "Прибрати") {
+            if (tracker.edges.isNotEmpty()) tracker.edges.removeAt(tracker.edges.size - 1)
+            applyLines()
+        })
+        add(editBar, icon("🗑️", "Стерти") {
+            AlertDialog.Builder(this).setTitle("Стерти всі намальовані лінії?").setPositiveButton("Стерти") { _, _ ->
+                tracker.edges.clear()
+                applyLines()
+            }.setNegativeButton("Ні", null).show()
+        })
+        add(editBar, icon("✅", "Готово", ON) { closeEditor() })
+        showBar(true)
+    }
+
+    private fun onLineDrawn(e: Edge?) {
+        if (e == null) {
+            toast(
+                if (tracker.floorY == null) "Ще не бачу підлоги. Повільно поводи камерою по підлозі"
+                else if (overlay.drawUpright) "Почни знизу, там, де кут стоїть на підлозі" else "Веди пальцем по підлозі, не далі 8 м"
+            )
+            return
+        }
+        val done = Edges.add(tracker.edges, e, mesh?.edges?.filter { !it.drawn } ?: emptyList())
+        if (done == null) {
+            toast("Надто коротко. Проведи довшу лінію")
+            return
+        }
+        // намальоване на відео ще кілька секунд уточнюємо за самим відео
+        if (!mapBig) {
+            fresh = fresh + (done to if (e.upright) 30 else 10)
+            freshUntil = SystemClock.elapsedRealtime() + 12_000
+        }
+        applyLines()
+        say((if (e.upright) "Вертикальний кут" else String.format(Locale.US, "Край підлоги %.1f м", e.length)) + " записано")
+    }
+
+    private fun askAlign() {
+        val box = panel()
+        var share = parkPrefs.getInt("align", 0).let { if (it == 0) 100 else it }
+        slider(box, "Рівняти вздовж ліній", 0, 100, share) { share = it }
+        box.addView(small("Квадратики стін підсуваються до білих і рожевих ліній і стають паралельно до них. Зайва підлога за лінією зникає.\n\n0% - як наскановано, 100% - точно по лінії. Сама сітка не псується: відсоток можна змінити будь-коли."))
+        fun set(v: Int) {
+            parkPrefs.edit().putInt("align", v).apply()
+            applyLines()
+            toast(if (v == 0) "Сітка як наскановано" else "Згладжую на $v%")
+        }
+        AlertDialog.Builder(this).setTitle("📐 Згладити сітку").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Згладити") { _, _ -> set(share) }
+            .setNeutralButton("Як було") { _, _ -> set(0) }
+            .setNegativeButton("Закрити", null).show()
+    }
+
+    /** Потік worker: шукає в кадрі лінії кімнати й підсуває до них сітку. */
+    private fun followLines(grey: ByteArray, w: Int, h: Int, fx: Double, fy: Double, cx: Double, cy: Double, pose: CameraPose, map: MapFrame) {
+        val floor = mesh?.floorY ?: tracker.floorY ?: return
+        // мітка щойно поправила місце: стара поправка під відео вже не про нього
+        val eye = pose.point(Vec(0.0, 0.0, 0.0))
+        val before = watchFrame
+        if (before != null && (before.toMap(eye) - map.toMap(eye)).length > 0.03) watch.reset()
+        watchFrame = map
+        val lens = Lens3.of(pose, map, fx, fy, cx, cy, w, h)
+        val hidden = depthShot
+        val young = fresh
+        if (young.isNotEmpty() && SystemClock.elapsedRealtime() > freshUntil) {
+            fresh = emptyMap()                                // краю в кадрі не видно: лишаємо, як намалювали
+            runOnUiThread { applyLines() }
+            return
+        }
+        if (young.isNotEmpty()) {
+            val left = HashMap(young)
+            for ((e, n) in young) if (watch.refine(grey, lens, e, floor, hidden)) {
+                if (n <= 1) left.remove(e) else left[e] = n - 1
+            }
+            val done = left.size < young.size
+            runOnUiThread {
+                // поки рахували, могли намалювати ще одну
+                fresh = fresh.mapNotNull { (e, n) -> if (e in young) left[e]?.let { e to it } else e to n }.toMap()
+                if (done) applyLines() else overlay.invalidate()
+            }
+            return
+        }
+        if (overlay.edit == Edit.LINES) return                // поки малюють, сітка стоїть
+        watch.look(grey, lens, linesNow, floor, hidden)
+        fitWanted = watch.fit
+        val caught = watch.caught
+        runOnUiThread { overlay.caught = caught }
+    }
+
+    /** Потік GL: сітка підпливає до потрібного місця, а не стрибає. */
+    private fun glide(now: Long): Fit {
+        val k = 1 - Math.exp(-(now - fitMs).coerceIn(0, 2000) / 400.0)
+        fitMs = now
+        fitShown = fitShown.toward(if (adapting || fresh.isNotEmpty()) fitWanted else if (scanning) Fit() else fitWanted, k)
+        return fitShown
     }
 
     /** Кольорові квадратики з назвами й площею: те саме, що на сітці. */
@@ -1052,6 +1257,15 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             setTextColor(k.color)
             setPadding(0, 0, 0, 0)
         })
+        box.addView(check("Підлаштовувати сітку під кути на відео", adapt) {
+            adapt = it
+            parkPrefs.edit().putBoolean("adapt", it).apply()
+            if (!it) worker.execute {
+                watch.reset()
+                fitWanted = Fit()
+                runOnUiThread { overlay.caught = emptySet() }
+            }
+        })
         box.addView(check("Накласти сітку на відео", gridOnVideo) {
             gridOnVideo = it
             parkPrefs.edit().putBoolean("grid", it).apply()
@@ -1072,6 +1286,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 }
             }
         }
+        button("✏️ Лінії: край підлоги й кути") { editLines() }
+        button("📐 Згладити вздовж ліній: ${parkPrefs.getInt("align", 0)}%") { askAlign() }
         button("📌 Мітка-щуп: " + if (overlay.probe < 0) "нема" else "${overlay.probe}") { chooseProbe() }
         button("💡 Як краще сканувати") { showScanRules() }
         if (mesh != null) {
@@ -1900,7 +2116,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     }
 
     /** drawn - цей кадр показано на екрані, тож лінії й точки малюємо саме під нього. */
-    private class Shot(val world: Vec, val direction: Double, val eye: RoomOverlay.Eye, val drawn: Boolean)
+    private class Shot(val world: Vec, val direction: Double, val eye: RoomOverlay.Eye, val drawn: Boolean, val fit: Fit)
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -1951,15 +2167,19 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             else Vec(up[0].toDouble(), 0.0, up[2].toDouble()) * (if (back[1] > 0) 1.0 else -1.0)
             if (draw && around == null && (gridOnVideo || scanning) && gridFits) mesh?.let { m ->
                 val onMap = FloatArray(16)
-                Matrix.multiplyMM(onMap, 0, both, 0, mapToWorld, 0)
+                val moved = FloatArray(16)
+                Matrix.multiplyMM(moved, 0, mapToWorld, 0, matrixOf(fitShown), 0)
+                Matrix.multiplyMM(onMap, 0, both, 0, moved, 0)
                 gridPicture.draw(m, onMap, gridAlpha)
             }
+            val now = SystemClock.elapsedRealtime()
+            adapting = adapt && !scanning && around == null && gridFits && (gridOnVideo || overlay.edit == Edit.LINES) && linesNow.isNotEmpty()
+            val fit = if (draw) glide(now) else fitShown
             val eye = RoomOverlay.Eye(both, inverse, 1.0 / projection[0], 1.0 / projection[5], asin(-back[1].toDouble().coerceIn(-1.0, 1.0)))
-            val shot = Shot(Vec(pose.tx().toDouble(), pose.ty().toDouble(), pose.tz().toDouble()), forward.azimuth, eye, draw)
+            val shot = Shot(Vec(pose.tx().toDouble(), pose.ty().toDouble(), pose.tz().toDouble()), forward.azimuth, eye, draw, fit)
             post(draw) { onShot(shot) }
 
             photoWanted?.let { done -> if (snap(frame, done)) photoWanted = null }
-            val now = SystemClock.elapsedRealtime()
             if (scanning && now - lastFacesMs >= meshPauseMs) {
                 lastFacesMs = now
                 collectFaces(s)
@@ -1976,7 +2196,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 lastDetectMs = now
                 if (!startDetection(frame, now)) detecting.set(false)
             }
-            if ((parkOn || scanning) && hasDepth && now - lastDepthMs >= DEPTH_EVERY_MS && measuring.compareAndSet(false, true)) {
+            if ((parkOn || scanning || adapting) && hasDepth && now - lastDepthMs >= DEPTH_EVERY_MS && measuring.compareAndSet(false, true)) {
                 lastDepthMs = now
                 if (!startDepth(frame, forward, now)) measuring.set(false)
             }
@@ -1985,6 +2205,17 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         } catch (_: Exception) {
             // один зіпсований кадр не повинен закривати застосунок
         }
+    }
+
+    private fun matrixOf(f: Fit) = FloatArray(16).also { m ->
+        m[0] = cos(f.turn).toFloat()
+        m[2] = -sin(f.turn).toFloat()
+        m[5] = 1f
+        m[8] = sin(f.turn).toFloat()
+        m[10] = cos(f.turn).toFloat()
+        m[12] = f.x.toFloat()
+        m[14] = f.z.toFloat()
+        m[15] = 1f
     }
 
     /** Сітка на темному тлі, вигляд з боку; накладка малює на ній точки й робота. */
@@ -2153,6 +2384,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val f = k.focalLength
         val c = k.principalPoint
         val side = markerSide
+        val toMap = frameOfMap
         worker.execute {
             try {
                 val mat = Mat(h, w, CvType.CV_8UC1)
@@ -2163,6 +2395,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                     .map { MarkerFinder.toSight(it, pose, now) }
                 mat.release()
                 if (sights.isNotEmpty()) runOnUiThread { if (!isFinishing) onSights(sights) }
+                if ((adapting || fresh.isNotEmpty() && gridFits) && ++watchTurn % 2 == 0) {
+                    followLines(grey, w, h, f[0].toDouble(), f[1].toDouble(), c[0].toDouble(), c[1].toDouble(), pose, toMap)
+                }
             } catch (_: Exception) {
             } finally {
                 detecting.set(false)
@@ -2175,7 +2410,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun startDepth(frame: Frame, forward: Vec, now: Long): Boolean {
         val floor = floorWorldY
         val recording = scanning
-        if (floor.isNaN() && !recording) return false
+        val watching = adapting
+        if (floor.isNaN() && !recording && !watching) return false
         val w: Int
         val h: Int
         val depth: ShortArray
@@ -2219,6 +2455,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         worker.execute {
             try {
                 if (recording) judge(depth, sure)
+                if (watching) depthShot = DepthShot(Lens3.of(pose, toMap, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, w, h), depth, sure)
                 if (fresh && scanning) {
                     scan.addDepth(w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, toMap)
                 }
@@ -2322,6 +2559,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (tracker.located) pilot.onPose(tracker.position, tracker.heading, now)
         val visible = seen.values.filter { now - it.ms < maxOf(SHOW_MARKER_MS, frameMs * 2 + 200) }
         pace.onPose(shot.world, shot.direction, now)
+        if (shot.drawn) overlay.fit = if (orbit == null) shot.fit else Fit()
         if (orbit == null && shot.drawn) overlay.show(tracker, target, visible, shot.eye)
         map.show(tracker, target)
 
@@ -2337,6 +2575,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема"
             else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: if (isProbe(it.id)) "щуп" else "нова ${it.id}" }
         }
+        if (adapting && !pilot.active && overlay.caught.isNotEmpty()) lines += "📐 Сітка тримається за ліній: ${overlay.caught.size}"
         if (parked) lines += "🅿️ Стоянка, ${pace.parkPerMinute} кадрів за хвилину. Торкнись екрана - відео стане плавним"
         if (scanning) lines += "⏺ " + (coach.onPose(shot.world, shot.direction, now)?.let { "👉 $it" } ?: "Добре, сканую далі") +
             if (hasDepth) "" else ". Цей телефон бачить лише окремі точки"

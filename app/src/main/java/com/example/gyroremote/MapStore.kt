@@ -71,6 +71,9 @@ class MapStore(private val context: Context) {
             put(JSONObject(), it.pos).put("name", it.name).put("heading", it.heading).put("photo", it.photo)
         }))
         o.put("loop", JSONArray(t.loop.map { put(JSONObject(), it) }))
+        o.put("edges", JSONArray(t.edges.map {
+            JSONObject().put("upright", it.upright).put("a", put(JSONObject(), it.a)).put("b", put(JSONObject(), it.b)).put("in", put(JSONObject(), it.inward))
+        }))
         t.floorY?.let { o.put("floorY", it) }
         t.north?.let { o.put("north", it) }
         return o.toString(1)
@@ -81,6 +84,7 @@ class MapStore(private val context: Context) {
         t.markers.clear()
         t.points.clear()
         t.loop.clear()
+        t.edges.clear()
         t.floorY = null
         t.north = null
         try {
@@ -99,6 +103,10 @@ class MapStore(private val context: Context) {
             }
             val line = o.optJSONArray("loop") ?: JSONArray()
             for (i in 0 until line.length()) t.loop += vec(line.getJSONObject(i))
+            val lines = o.optJSONArray("edges") ?: JSONArray()
+            for (i in 0 until lines.length()) lines.getJSONObject(i).let { e ->
+                t.edges += Edge(vec(e.getJSONObject("a")), vec(e.getJSONObject("b")), e.getBoolean("upright"), vec(e.getJSONObject("in")))
+            }
             if (o.has("floorY")) t.floorY = o.getDouble("floorY")
             if (o.has("north")) t.north = o.getDouble("north")
             return true
@@ -106,6 +114,7 @@ class MapStore(private val context: Context) {
             t.markers.clear()
             t.points.clear()
             t.loop.clear()
+            t.edges.clear()
             return false
         }
     }

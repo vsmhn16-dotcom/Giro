@@ -110,7 +110,7 @@ class PermissionsActivity : AppCompatActivity() {
         }
         val power = getSystemService(Context.POWER_SERVICE) as PowerManager
         items += Item(
-            "Без обмежень батареї", "щоб телефон не присипляв застосунок. У списку вибери GyroRemote",
+            "Без обмежень батареї", "щоб телефон не присипляв застосунок. У списку вибери GiroRobot",
             power.isIgnoringBatteryOptimizations(packageName), "Відкрити"
         ) { open(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         return items

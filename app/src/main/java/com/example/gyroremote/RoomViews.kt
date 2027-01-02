@@ -2,9 +2,11 @@ package com.example.gyroremote
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.opengl.Matrix
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -25,9 +27,18 @@ private const val GREY = 0xFF9AA0A6.toInt()
 private const val LINE = 0xFF1E88FF.toInt()
 private const val RED = 0xFFFF3B30.toInt()
 private const val YELLOW = 0xFFFFCC00.toInt()
+private const val MAGENTA = 0xFFFF2BD6.toInt()
 
 /** Що людина зараз малює пальцем. */
-enum class Edit { NONE, LOOP, PARK, ROOM }
+enum class Edit { NONE, LOOP, PARK, ROOM, LINES }
+
+/** Горизонтальний напрямок від лінії до людини: з того боку підлога. */
+private fun toward(a: Vec, b: Vec, me: Vec): Vec {
+    val u = Vec(b.x - a.x, 0.0, b.z - a.z)
+    if (u.length < 1e-6) return Vec(0.0, 0.0, 0.0)
+    val n = Vec(u.z, 0.0, -u.x) * (1 / u.length)
+    return if ((me - a).dot(n) < 0) n * -1.0 else n
+}
 
 /** Усе, що малюється поверх відео: мітки, точки, стрілка, синій периметр і смужки парктроніка. */
 @SuppressLint("ClickableViewAccessibility")
@@ -72,6 +83,15 @@ class RoomOverlay(context: Context) : View(context) {
     var symmetric = true
     var redCm = 40
     var yellowCm = 100
+
+    /** Лінії кімнати: намальовані й знайдені в сітці; fit - поправка під відео. */
+    var edges: List<Edge> = emptyList()
+    var caught: Set<Edge> = emptySet()
+    var fit = Fit()
+
+    /** Що малює палець у режимі ліній: вертикальний кут чи край підлоги. */
+    var drawUpright = false
+    var onLine: (Edge?) -> Unit = {}
 
     /** Номер мітки-щупа: вона переставна й на карту не пишеться. */
     var probe = -1
@@ -124,16 +144,47 @@ class RoomOverlay(context: Context) : View(context) {
         return (out[0] / out[3] + 1) / 2 * width to (1 - out[1] / out[3]) / 2 * height
     }
 
-    private fun floorAt(x: Float, y: Float): Vec? {
+    /** Промінь з камери крізь точку екрана, у світі ARCore. */
+    private fun ray(x: Float, y: Float): Pair<Vec, Vec>? {
         val e = eye ?: return null
-        val t = tracker ?: return null
         fun back(depth: Float): Vec {
             val out = FloatArray(4)
             Matrix.multiplyMV(out, 0, e.inverse, 0, floatArrayOf(x / width * 2 - 1, 1 - y / height * 2, depth, 1f), 0)
             return Vec((out[0] / out[3]).toDouble(), (out[1] / out[3]).toDouble(), (out[2] / out[3]).toDouble())
         }
         val near = back(-1f)
-        return t.floorHit(near, back(1f) - near)
+        return near to back(1f) - near
+    }
+
+    private fun floorAt(x: Float, y: Float): Vec? {
+        val (from, to) = ray(x, y) ?: return null
+        return tracker?.floorHit(from, to)
+    }
+
+    /** Перетворює рух пальця на лінію кімнати. null - палець був не на підлозі. */
+    private fun lineOf(from: Pair<Float, Float>, to: Pair<Float, Float>): Edge? {
+        val t = tracker ?: return null
+        val me = t.position
+        if (!drawUpright) {
+            val a = fit.back(floorAt(from.first, from.second) ?: return null)
+            val b = fit.back(floorAt(to.first, to.second) ?: return null)
+            return Edge(a, b, false, toward(a, b, me))
+        }
+        // нижній кінець стоїть на підлозі, верхній - на тій самій прямовисній лінії
+        val (low, high) = if (from.second > to.second) from to to else to to from
+        val foot = floorAt(low.first, low.second) ?: return null
+        var top = foot.y + 1.0                                // просто торкнулись: метр угору
+        if (low.second - high.second > 24 * d) {
+            val (o, r) = ray(high.first, high.second) ?: return null
+            val eyeAt = t.toMap(o)
+            val dir = t.frame.turn(r)
+            val out = Vec(foot.x - eyeAt.x, 0.0, foot.z - eyeAt.z)
+            val side = dir.x * out.x + dir.z * out.z
+            if (side < 1e-6) return null
+            top = eyeAt.y + dir.y * (out.x * out.x + out.z * out.z) / side
+        }
+        val q = fit.back(foot)
+        return Edge(q, Vec(q.x, top.coerceIn(foot.y + 0.1, foot.y + 3.0), q.z), true)
     }
 
     /** Чотири точки там, де на підлозі справді red і yellow метрів від телефона. null - підлоги ще не видно. */
@@ -192,6 +243,20 @@ class RoomOverlay(context: Context) : View(context) {
                 }
                 MotionEvent.ACTION_CANCEL -> finger.clear()
             }
+            Edit.LINES -> when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    finger.clear()
+                    finger += event.x to event.y
+                    finger += event.x to event.y
+                }
+                MotionEvent.ACTION_MOVE -> if (finger.size == 2) finger[1] = event.x to event.y
+                MotionEvent.ACTION_UP -> if (finger.size == 2) {
+                    val e = lineOf(finger[0], finger[1])
+                    finger.clear()
+                    onLine(e)
+                }
+                MotionEvent.ACTION_CANCEL -> finger.clear()
+            }
             Edit.ROOM -> {
                 pinch.onTouchEvent(event)
                 if (event.actionMasked == MotionEvent.ACTION_MOVE && event.pointerCount == 1 && !pinch.isInProgress && event.getPointerId(0) == lastFinger) {
@@ -236,6 +301,7 @@ class RoomOverlay(context: Context) : View(context) {
         if (edit != Edit.ROOM) drawPark(canvas)
         val t = tracker ?: return
         if (eye == null) return
+        if (t.located) drawEdges(canvas, t)
         if (t.located) drawLoop(canvas, t)
         if (edit == Edit.ROOM) drawRoom(canvas, t)
         for (s in sights.values) {
@@ -254,6 +320,39 @@ class RoomOverlay(context: Context) : View(context) {
             tag(canvas, String.format(Locale.US, "%s  %.1f м", p.name, t.position.floorDistance(p.pos)), x, y + 12 * d, fill.color)
         }
         if (edit == Edit.NONE) target?.let { drawArrow(canvas, t.guideTo(it.pos)) }
+    }
+
+    /** Край підлоги - білий, вертикальний кут - рожевий. Лінії, знайдені самою сіткою, тонкі. */
+    private fun drawEdges(c: Canvas, t: RoomTracker) {
+        for (e in edges) {
+            val seen = e in caught
+            if (!e.drawn && !seen && edit != Edit.LINES) continue
+            path.reset()
+            var open = false
+            val n = max(2, (e.length / 0.15).toInt())
+            for (k in 0..n) {
+                val s = project(t.toWorld(fit.of(e.a + (e.b - e.a) * (k.toDouble() / n))))
+                if (s == null) open = false
+                else if (open) path.lineTo(s.first, s.second)
+                else {
+                    path.moveTo(s.first, s.second)
+                    open = true
+                }
+            }
+            val wide = if (e.drawn) 4f else 2f
+            stroke.color = 0xA0000000.toInt()
+            stroke.strokeWidth = (wide + 3) * d
+            c.drawPath(path, stroke)
+            stroke.color = if (e.upright) MAGENTA else WHITE
+            stroke.alpha = if (seen || edit == Edit.LINES && e.drawn) 255 else 150
+            stroke.strokeWidth = wide * d
+            c.drawPath(path, stroke)
+        }
+        if (edit == Edit.LINES && finger.size == 2) {
+            stroke.color = if (drawUpright) MAGENTA else WHITE
+            stroke.strokeWidth = 3 * d
+            c.drawLine(finger[0].first, finger[0].second, finger[1].first, finger[1].second, stroke)
+        }
     }
 
     private fun drawLoop(c: Canvas, t: RoomTracker) {
@@ -417,6 +516,26 @@ class RoomMapView(context: Context) : View(context) {
     private var target: MapPoint? = null
     var route: Loop? = null
 
+    /** Сітка, як її видно згори. */
+    private var plan: Bitmap? = null
+    private var planAt: Scan.Plan? = null
+    private val planPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val frame = RectF()
+
+    /** Лінії кімнати; lines - малюємо їх пальцем, upright - вертикальні кути. */
+    var edges: List<Edge> = emptyList()
+    var lines = false
+    var upright = false
+    var onLine: (Edge?) -> Unit = {}
+    private var from: Vec? = null
+    private var to: Vec? = null
+
+    fun showPlan(b: Bitmap?, p: Scan.Plan?) {
+        plan = b
+        planAt = p
+        invalidate()
+    }
+
     /** Кути периметра можна ставити й тягнути. */
     var editing = false
     var onEdited: () -> Unit = {}
@@ -438,8 +557,28 @@ class RoomMapView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val t = tracker
-        if (!editing || t == null || width < 260 * d || !t.located) return super.onTouchEvent(event)
+        if (!editing && !lines || t == null || width < 260 * d || !t.located) return super.onTouchEvent(event)
         val at = Vec((event.x - width / 2f) / scale + midX, t.floorY ?: 0.0, (event.y - height / 2f) / scale + midZ)
+        if (lines) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    from = at
+                    to = at
+                }
+                MotionEvent.ACTION_MOVE -> to = at
+                MotionEvent.ACTION_UP -> {
+                    val a = from
+                    from = null
+                    if (a != null) onLine(
+                        if (upright) Edge(at, at + Vec(0.0, 1.2, 0.0), true)
+                        else if (a.floorDistance(at) < 0.15) null else Edge(a, at, false, toward(a, at, t.position))
+                    )
+                }
+                MotionEvent.ACTION_CANCEL -> from = null
+            }
+            invalidate()
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 moved = false
@@ -471,8 +610,9 @@ class RoomMapView(context: Context) : View(context) {
             return
         }
         val me = t.position
-        if (held < 0) {                                  // поки тягнемо кут, карта стоїть на місці
-            val all = t.markers.values.map { it.pos } + t.points.map { it.pos } + t.path + t.loop + me
+        if (held < 0 && from == null) {                  // поки тягнемо кут, карта стоїть на місці
+            val grid = planAt?.let { listOf(Vec(it.x0, 0.0, it.z0), Vec(it.x0 + it.w * it.step, 0.0, it.z0 + it.h * it.step)) } ?: emptyList()
+            val all = t.markers.values.map { it.pos } + t.points.map { it.pos } + t.path + t.loop + t.edges.flatMap { listOf(it.a, it.b) } + grid + me
             val minX = all.minOf { it.x }
             val maxX = all.maxOf { it.x }
             val minZ = all.minOf { it.z }
@@ -486,6 +626,13 @@ class RoomMapView(context: Context) : View(context) {
             midZ = (minZ + maxZ) / 2
         }
 
+        val p0 = planAt
+        plan?.let { b ->
+            if (p0 != null) {
+                frame.set(sx(p0.x0), sy(p0.z0), sx(p0.x0 + p0.w * p0.step), sy(p0.z0 + p0.h * p0.step))
+                canvas.drawBitmap(b, null, frame, planPaint)
+            }
+        }
         line.color = 0xFF5A5A5A.toInt()
         line.strokeWidth = d
         var gx = Math.floor(midX - width / 2.0 / scale)
@@ -505,6 +652,25 @@ class RoomMapView(context: Context) : View(context) {
             line.color = GREY
             line.strokeWidth = 2 * d
             canvas.drawPath(path, line)
+        }
+        for (e in edges) {
+            if (!e.drawn && !lines) continue
+            val seen = if (e.upright) MAGENTA else WHITE
+            if (e.upright) {
+                fill.color = seen
+                canvas.drawCircle(sx(e.a.x), sy(e.a.z), (if (big) 4f else 2f) * d, fill)
+            } else {
+                line.color = seen
+                line.strokeWidth = (if (e.drawn) (if (big) 3f else 2f) else 1f) * d
+                canvas.drawLine(sx(e.a.x), sy(e.a.z), sx(e.b.x), sy(e.b.z), line)
+            }
+        }
+        val a = from
+        val b = to
+        if (a != null && b != null) {
+            line.color = if (upright) MAGENTA else WHITE
+            line.strokeWidth = 3 * d
+            canvas.drawLine(sx(a.x), sy(a.z), sx(b.x), sy(b.z), line)
         }
         val loop = route?.points ?: t.loop
         if (loop.size > 1) {

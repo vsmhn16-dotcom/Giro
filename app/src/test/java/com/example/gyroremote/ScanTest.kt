@@ -25,8 +25,8 @@ class ScanTest {
     private val vase = Vec(3.0, 0.0, 2.0)
     private val radius = 0.22
 
-    private fun room(p: Vec) = p.turned(-tilt)
-    private fun map(p: Vec) = p.turned(tilt)
+    fun room(p: Vec) = p.turned(-tilt)
+    fun map(p: Vec) = p.turned(tilt)
     private fun curtain(x: Double) = 2.86 + 0.05 * sin(2 * PI * x / 0.24)
 
     /** Відстань уздовж променя до найближчого предмета; промінь у координатах кімнати. */
@@ -70,7 +70,7 @@ class ScanTest {
         return best
     }
 
-    private fun scan(s: Scan, from: Int, to: Int, person: Boolean) {
+    fun scan(s: Scan, from: Int, to: Int, person: Boolean) {
         val rnd = Random(6L + from)
         for (k in from until to) {
             val t = k * 0.049
@@ -104,7 +104,7 @@ class ScanTest {
         }
     }
 
-    private fun flat(x0: Double, x1: Double, z0: Double, z1: Double, y: Double) =
+    fun flat(x0: Double, x1: Double, z0: Double, z1: Double, y: Double) =
         Scan.Face(false, Vec(0.0, 1.0, 0.0), listOf(Vec(x0, y, z0), Vec(x1, y, z0), Vec(x1, y, z1), Vec(x0, y, z1)).map { map(it) })
 
     /** Що насправді в цьому місці кімнати; null - край чи стик, там не судимо. */

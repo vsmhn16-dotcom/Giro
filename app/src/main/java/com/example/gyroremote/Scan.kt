@@ -238,6 +238,20 @@ class Scan(size: Double = 0.05) {
     private var frame = 0
     private var pass = 0
     private var withDepth = false
+    private var linesChanged = false
+
+    /** Лінії, які намалювала людина, і наскільки рівняти квадратики вздовж ліній, 0..1. */
+    private var drawn = listOf<Edge>()
+    var share = 0.0
+
+    /** Висота підлоги в останній сітці. */
+    var floorY: Double? = null
+        private set
+
+    fun setLines(all: List<Edge>) {
+        drawn = all
+        linesChanged = true
+    }
 
     val empty get() = faces.isEmpty() && cells.n == 0 && probes.isEmpty() && kept.isEmpty() && dots.empty
 
@@ -406,7 +420,8 @@ class Scan(size: Double = 0.05) {
 
     /** Повертає кубики вздовж стін, коли стін видно вже досить. */
     private fun settle() {
-        if (cells.n < turnedAt * 2) return
+        if (cells.n < turnedAt * 2 && !linesChanged) return
+        linesChanged = false
         val bins = DoubleArray(45)
         fun vote(azimuth: Double, weight: Double) {
             bins[(fold(azimuth) / (PI / 2) * 45).toInt().coerceIn(0, 44)] += weight
@@ -417,6 +432,8 @@ class Scan(size: Double = 0.05) {
             if (cells.frames[i] >= MIN_FRAMES && abs(cells.dir[i * 3 + 1]) < 0.25 && x * x + z * z > 0.7) vote(atan2(x, z), 1.0)
         }
         for (g in faces) if (g.upright) vote(g.normal.azimuth + turn, g.area * 100)
+        // намальоване людиною важливіше: ряди стануть паралельно до її ліній
+        for (e in drawn) if (!e.upright) vote(e.along.azimuth + turn, e.length * 1e5)
         if (bins.sum() < 250) return
         val best = bins.indices.maxByOrNull { bins[it] * 2 + bins[(it + 1) % 45] + bins[(it + 44) % 45] } ?: return
         // точніше, ніж два градуси: середнє з трьох сусідніх
@@ -642,7 +659,8 @@ class Scan(size: Double = 0.05) {
             }
         }
 
-        val floor = floorLevel(shown, solid, sy, level)
+        floorY = floorLevel(shown, solid, sy, level)
+        val floor = floorY ?: 0.0
         val columns = Columns()
         for (i in 0 until n) if (shown[i] && solid[i] && abs(sy[i]) < 0.42f) {
             columns.add(c.at[i * 3].toDouble(), c.at[i * 3 + 1].toDouble(), c.at[i * 3 + 2].toDouble())
@@ -745,7 +763,7 @@ class Scan(size: Double = 0.05) {
     }
 
     /** Підлога - найнижча велика горизонтальна поверхня. */
-    private fun floorLevel(shown: BooleanArray, solid: BooleanArray, up: FloatArray, level: FloatArray): Double {
+    private fun floorLevel(shown: BooleanArray, solid: BooleanArray, up: FloatArray, level: FloatArray): Double? {
         val bins = HashMap<Int, DoubleArray>()
         fun vote(y: Double, area: Double) {
             val b = bins.getOrPut(floor(y / 0.05).toInt()) { DoubleArray(2) }
@@ -755,9 +773,9 @@ class Scan(size: Double = 0.05) {
         for (i in shown.indices) if (shown[i] && solid[i] && up[i] > 0.85f) vote(level[i].toDouble(), size * size)
         for (f in faces) if (!f.upright && f.normal.y > 0) vote(f.center.y, f.area * if (withDepth) 0.3 else 1.0)
         fun around(k: Int, c: Int) = (bins[k - 1]?.get(c) ?: 0.0) + (bins[k]?.get(c) ?: 0.0) + (bins[k + 1]?.get(c) ?: 0.0)
-        val most = bins.keys.maxOfOrNull { around(it, 0) } ?: return 0.0
+        val most = bins.keys.maxOfOrNull { around(it, 0) } ?: return null
         val best = bins.keys.filter { around(it, 0) > max(0.15, most * 0.25) }.minOrNull()
-            ?: bins.keys.maxByOrNull { around(it, 0) } ?: return 0.0
+            ?: bins.keys.maxByOrNull { around(it, 0) } ?: return null
         // із сусідніх сходинок беремо найповнішу
         val k = (best..best + 2).maxByOrNull { around(it, 0) } ?: best
         return around(k, 1) / max(1e-9, around(k, 0))
@@ -1004,9 +1022,71 @@ class Scan(size: Double = 0.05) {
      * Готові дані для відеокарти: по 6 вершин на квадратик, 20 байтів кожна - місце (3 float),
      * куди дивиться (3 byte) і край u, колір (3 byte) і край v. areas - площа кожного виду, м².
      */
-    class Mesh(val data: ByteBuffer, val vertices: Int, val center: Vec, val radius: Double, val areas: DoubleArray)
+    class Mesh(
+        val data: ByteBuffer, val vertices: Int, val center: Vec, val radius: Double, val areas: DoubleArray,
+        val edges: List<Edge>, val floorY: Double?, val plan: Plan
+    )
 
-    fun mesh(t: Tiles = tiles()): Mesh {
+    /** Сітка згори: кольори 5 см на піксель, x0 і z0 - лівий верхній кут на карті. */
+    class Plan(val colors: IntArray, val w: Int, val h: Int, val x0: Double, val z0: Double, val step: Double)
+
+    private fun plan(t: Tiles): Plan {
+        var x0 = 1e9
+        var z0 = 1e9
+        var x1 = -1e9
+        var z1 = -1e9
+        for (i in 0 until t.n) {
+            x0 = min(x0, t.at[i * 3].toDouble())
+            x1 = max(x1, t.at[i * 3].toDouble())
+            z0 = min(z0, t.at[i * 3 + 2].toDouble())
+            z1 = max(z1, t.at[i * 3 + 2].toDouble())
+        }
+        if (t.n == 0) return Plan(IntArray(1), 1, 1, 0.0, 0.0, 0.05)
+        // величезну карту малюємо грубіше, щоб картинка влізла в пам'ять
+        val step = max(0.05, max(x1 - x0, z1 - z0) / 600)
+        val w = ((x1 - x0) / step).toInt() + 1
+        val h = ((z1 - z0) / step).toInt() + 1
+        val out = IntArray(w * h)
+        val rank = ByteArray(w * h)
+        for (i in 0 until t.n) {
+            val k = t.kindOf(i)
+            // стіна видніша за підлогу під нею
+            val r: Byte = if (k == Kind.UNKNOWN) 1 else if (k == Kind.FLOOR) 2 else if (abs(t.dir[i * 3 + 1]) > 0.85f) 3 else 4
+            val reach = (t.half[i] / step).toInt()
+            val px = ((t.at[i * 3] - x0) / step).toInt()
+            val pz = ((t.at[i * 3 + 2] - z0) / step).toInt()
+            for (x in px - reach..px + reach) for (z in pz - reach..pz + reach) {
+                if (x !in 0 until w || z !in 0 until h || rank[z * w + x] >= r) continue
+                rank[z * w + x] = r
+                out[z * w + x] = (k.color and 0xFFFFFF) or (if (r >= 4) 0xFF000000.toInt() else 0x80000000.toInt())
+            }
+        }
+        // ряди сітки стоять косо до пікселів плану: крихітні дірки закриваємо сусідом
+        val full = out.copyOf()
+        for (z in 1 until h - 1) for (x in 1 until w - 1) {
+            if (out[z * w + x] != 0) continue
+            var n = 0
+            var best = -1
+            for (dx in -1..1) for (dz in -1..1) {
+                val j = (z + dz) * w + x + dx
+                if (out[j] == 0) continue
+                n++
+                if (best < 0 || rank[j] < rank[best]) best = j
+            }
+            if (n >= 5) full[z * w + x] = out[best]
+        }
+        return Plan(full, w, h, x0, z0, step)
+    }
+
+    /** Сітка для екрана: квадратики вирівняно вздовж ліній на share. */
+    fun mesh(): Mesh {
+        val raw = tiles()
+        val floor = floorY ?: drawn.firstOrNull { !it.upright }?.a?.y ?: return mesh(raw, drawn)
+        val edges = Edges.together(drawn, if (floorY == null) emptyList() else Edges.fromTiles(raw, size, floor, turn))
+        return mesh(Edges.align(raw, edges, share, size, floor), edges)
+    }
+
+    fun mesh(t: Tiles, edges: List<Edge> = emptyList()): Mesh {
         val data = ByteBuffer.allocateDirect(max(1, t.n) * 6 * 20).order(ByteOrder.nativeOrder())
         val areas = DoubleArray(KINDS.size)
         val low = doubleArrayOf(1e9, 1e9, 1e9)
@@ -1044,7 +1124,7 @@ class Scan(size: Double = 0.05) {
         }
         val a = Vec(low[0], low[1], low[2])
         val b = Vec(high[0], high[1], high[2])
-        return Mesh(data, t.n * 6, (a + b) * 0.5, (b - a).length / 2, areas)
+        return Mesh(data, t.n * 6, (a + b) * 0.5, (b - a).length / 2, areas, edges, floorY, plan(t))
     }
 
     /** Усі виміри текстом: щоб надіслати на перевірку й точніше підібрати межі видів. */

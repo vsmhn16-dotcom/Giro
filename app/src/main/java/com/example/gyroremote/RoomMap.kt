@@ -77,6 +77,9 @@ class RoomTracker {
     /** Кути периметра на підлозі, у порядку, в якому їх намальовано. Лінія замкнена. */
     val loop = mutableListOf<Vec>()
 
+    /** Лінії кімнати, намальовані вручну: край підлоги й вертикальні кути. */
+    val edges = mutableListOf<Edge>()
+
     /** Висота підлоги на карті; null - ще не бачили. */
     var floorY: Double? = null
 
@@ -123,6 +126,7 @@ class RoomTracker {
         if (located) {                          // без міток старі точки прив'язати нема до чого
             points.clear()
             loop.clear()
+            edges.clear()
             north = null
             floorY = null
         }
@@ -144,6 +148,7 @@ class RoomTracker {
         markers.clear()
         points.clear()
         loop.clear()
+        edges.clear()
         startSession()
     }
 

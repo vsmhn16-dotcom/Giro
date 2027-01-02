@@ -197,7 +197,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
         if (results.values.all { it }) {
             startBleScan()
         } else {
-            setBleStatus("BLE: немає дозволу. Дай його застосунку GyroRemote в налаштуваннях телефону")
+            setBleStatus("BLE: немає дозволу. Дай його застосунку GiroRobot в налаштуваннях телефону")
         }
     }
 

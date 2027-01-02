@@ -46,7 +46,7 @@ class MapPoint(var name: String, val pos: Vec, val heading: Double, var photo: S
  */
 class MarkerSight(
     val id: Int, val pos: Vec, val dir: Double, val floor: Boolean, val distance: Double, val ms: Long,
-    val sure: Boolean = true
+    val sure: Boolean = true, val normal: Vec = Vec(0.0, 1.0, 0.0)
 )
 
 /**

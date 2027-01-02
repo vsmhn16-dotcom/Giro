@@ -108,7 +108,7 @@ class MarkerFinder {
             val normal = pose.direction(f.normal)
             val floor = normal.y > 0.7
             val dir = if (floor) pose.direction(f.top) else normal
-            return MarkerSight(f.id, pose.point(f.pos), dir.azimuth, floor, f.pos.length, ms, f.sure)
+            return MarkerSight(f.id, pose.point(f.pos), dir.azimuth, floor, f.pos.length, ms, f.sure, normal)
         }
     }
 }

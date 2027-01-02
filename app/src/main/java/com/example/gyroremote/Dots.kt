@@ -17,12 +17,16 @@ import kotlin.math.sqrt
 class Dots {
     private class Dot(var at: Vec, var toEye: Vec, var seen: Int)
 
-    private companion object {
-        const val MAX = 30_000
-        const val NEAR = 0.30                      // сусіди, за якими визначаємо поверхню
-        const val MIN_SEEN = 3
-        const val ROUND_OFF = 0.022                // точка на колі, якщо відхилення менше
-        const val ROUND_MIN = 10
+    /** Латка 10 см: де вона, куди дивиться і чи кругла. */
+    class Patch(val round: Boolean, val at: Vec, val normal: Vec)
+
+    companion object {
+        const val SIZE = 0.10
+        private const val MAX = 30_000
+        private const val NEAR = 0.30                      // сусіди, за якими визначаємо поверхню
+        private const val MIN_SEEN = 3
+        private const val ROUND_OFF = 0.022                // точка на колі, якщо відхилення менше
+        private const val ROUND_MIN = 10
     }
 
     private val dots = HashMap<Int, Dot>()
@@ -49,7 +53,7 @@ class Dots {
     private fun box(v: Double) = floor(v / NEAR).toInt()
     private fun key(x: Int, y: Int, z: Int) = Triple(x, y, z)
 
-    fun cells(): List<Scan.Cell> {
+    fun patches(): List<Patch> {
         val sure = dots.values.filter { it.seen >= MIN_SEEN }
         if (sure.isEmpty()) return emptyList()
         val boxes = sure.groupBy { key(box(it.at.x), box(it.at.y), box(it.at.z)) }
@@ -60,7 +64,7 @@ class Dots {
         }
 
         val rnd = Random(1)
-        return sure.groupBy { key(floor(it.at.x / Scan.SIZE).toInt(), floor(it.at.y / Scan.SIZE).toInt(), floor(it.at.z / Scan.SIZE).toInt()) }
+        return sure.groupBy { key(floor(it.at.x / SIZE).toInt(), floor(it.at.y / SIZE).toInt(), floor(it.at.z / SIZE).toInt()) }
             .mapNotNull { (_, mine) ->
                 val middle = mine.fold(Vec(0.0, 0.0, 0.0)) { a, d -> a + d.at } * (1.0 / mine.size)
                 val toEye = mine.fold(Vec(0.0, 0.0, 0.0)) { a, d -> a + d.toEye }
@@ -69,16 +73,16 @@ class Dots {
                 if (near.size < 4) return@mapNotNull null    // самотня точка - найчастіше помилка
                 val flat = plane(near.map { it.at })
                 val side = flat?.let { if (it.dot(toEye) < 0) it * -1.0 else it }
-                if (side != null && side.y > 0.8) return@mapNotNull Scan.Cell.of(middle, side, Scan.Kind.FLAT)
+                if (side != null && side.y > 0.8) return@mapNotNull Patch(false, middle, side)
                 // велика рівна стіна: далі можна не шукати
                 if (side != null && wide.count { abs((it.at - middle).dot(side)) < 0.04 } > wide.size * 0.8) {
-                    return@mapNotNull Scan.Cell.of(middle, upright(side), Scan.Kind.WALL)
+                    return@mapNotNull Patch(false, middle, upright(side))
                 }
-                if (level(middle, near)) return@mapNotNull Scan.Cell.of(middle, Vec(0.0, 1.0, 0.0), Scan.Kind.FLAT)
+                if (level(middle, near)) return@mapNotNull Patch(false, middle, Vec(0.0, 1.0, 0.0))
                 // коло шукаємо й серед рівного: шматок великої вази теж майже плаский
                 val round = circle(middle, wide, rnd)
-                if (round != null) return@mapNotNull Scan.Cell.of(middle, round, Scan.Kind.ROUND)
-                Scan.Cell.of(middle, upright(side ?: toEye), Scan.Kind.WALL)
+                if (round != null) return@mapNotNull Patch(true, middle, round)
+                Patch(false, middle, upright(side ?: toEye))
             }
     }
 

@@ -22,6 +22,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -170,7 +173,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     @Volatile private var scanning = false
     @Volatile private var gridOnVideo = false
     @Volatile private var gridAlpha = 0.6f
-    private var scanText = ""
+    private var scanText: CharSequence = ""
+    private val coach = ScanCoach()
+    private val probeFinder = ProbeFinder()
+    private var probeCount = 0
     private var scanEye: Vec? = null
     private var scanTurn = 0.0
     private var lastFacesMs = 0L
@@ -271,6 +277,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         gridAlpha = parkPrefs.getInt("gridAlpha", 60) / 100f
         gridOnVideo = parkPrefs.getBoolean("grid", false)
         gridLoose = tracker.markers.isEmpty()
+        overlay.probe = parkPrefs.getInt("probe", 0)
         loadGrid()
         refreshRoute()
         showToggles()
@@ -963,6 +970,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val file = store.grid
         worker.execute {
             scan.clear()
+            scan.resize(parkPrefs.getInt("gridMm", 50) / 1000.0)
             try {
                 if (file.isFile) scan.read(file.inputStream())
             } catch (_: IOException) {
@@ -974,11 +982,49 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     /** Лише з потоку worker. */
     private fun publishMesh() {
-        val cells = scan.solid()
-        mesh = if (scan.empty) null else scan.mesh(cells)
-        val (flat, wall, round) = scan.summary(cells)
-        val s = String.format(Locale.US, "горизонтальне %.0f м², вертикальне %.0f м², кругле %.1f м²", flat, wall, round)
-        runOnUiThread { scanText = s }
+        val m = if (scan.empty) null else scan.mesh()
+        mesh = m
+        runOnUiThread { scanText = if (m == null) "" else legend(m.areas) }
+    }
+
+    /** Кольорові квадратики з назвами й площею: те саме, що на сітці. */
+    private fun legend(areas: DoubleArray): CharSequence {
+        val out = SpannableStringBuilder()
+        for (k in Scan.Kind.values()) {
+            val m2 = areas[k.ordinal]
+            if (m2 < 0.05) continue
+            val from = out.length
+            out.append("■ ")
+            out.setSpan(ForegroundColorSpan(k.color), from, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            out.append(k.short + String.format(Locale.US, if (m2 < 10) " %.1f   " else " %.0f   ", m2))
+        }
+        return if (out.isEmpty()) "ще порожньо" else out.append("м²")
+    }
+
+    /** Переставна мітка: під час сканування показує голу поверхню, на карту не пишеться. */
+    private fun isProbe(id: Int) = id == overlay.probe && !tracker.markers.containsKey(id)
+
+    private fun chooseProbe(then: () -> Unit = {}) {
+        val free = (0..11).filter { !tracker.markers.containsKey(it) }
+        choose("Яка мітка буде щупом?", free.map { "Мітка $it" } + "Без щупа") { i ->
+            overlay.probe = free.getOrElse(i) { -1 }
+            parkPrefs.edit().putInt("probe", overlay.probe).apply()
+            then()
+        }
+    }
+
+    /** Вимірювання сітки текстом: за ними можна підправити програму під справжню кімнату. */
+    private fun shareGrid() {
+        toast("Готую файл...")
+        val name = "sitka_" + SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(Date()) + ".csv"
+        worker.execute {
+            try {
+                val f = store.writeFile(name) { o -> o.bufferedWriter().let { w -> scan.table(w); w.flush() } }
+                runOnUiThread { share(f) }
+            } catch (_: IOException) {
+                runOnUiThread { toast("Файл не записався") }
+            }
+        }
     }
 
     private fun showGrid() {
@@ -1001,10 +1047,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             }
         })
         if (gridLoose && mesh != null) box.addView(small("⚠️ Міток на карті нема, тому на відео сітка стати не може. Дивись її як 3D-кімнату."))
-        box.addView(small(if (mesh == null) "Сітки ще нема. Обійди кімнату з телефоном у руках, і вона намалюється." else "Є: $scanText"))
-        for ((kind, title) in listOf(
-            Scan.Kind.FLAT to "горизонтальне: підлога, стіл", Scan.Kind.WALL to "вертикальне: стіни, двері, шафи", Scan.Kind.ROUND to "кругле: вази, стовпи"
-        )) box.addView(small("■ $title").apply { setTextColor(GridPicture.COLORS.getValue(kind)) })
+        box.addView(small(if (mesh == null) "Сітки ще нема. Обійди кімнату з телефоном у руках, і вона намалюється." else SpannableStringBuilder("Є: ").append(scanText)))
+        for (k in Scan.Kind.values()) box.addView(small("■ ${k.title}").apply {
+            setTextColor(k.color)
+            setPadding(0, 0, 0, 0)
+        })
         box.addView(check("Накласти сітку на відео", gridOnVideo) {
             gridOnVideo = it
             parkPrefs.edit().putBoolean("grid", it).apply()
@@ -1015,8 +1062,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             parkPrefs.edit().putInt("gridAlpha", it).apply()
         }
         button(if (mesh == null) "⏺ Сканувати кімнату" else "⏺ Досканувати ще") { startScan() }
+        button("🔳 Квадратик: ${parkPrefs.getInt("gridMm", 50) / 10} см") {
+            val sizes = listOf(30, 50, 100)
+            choose("Розмір квадратика", listOf("3 см: дрібно, телефон гріється більше", "5 см: звичайно", "10 см: великі, найшвидше")) { i ->
+                parkPrefs.edit().putInt("gridMm", sizes[i]).apply()
+                worker.execute {
+                    scan.resize(sizes[i] / 1000.0)
+                    publishMesh()
+                }
+            }
+        }
+        button("📌 Мітка-щуп: " + if (overlay.probe < 0) "нема" else "${overlay.probe}") { chooseProbe() }
+        button("💡 Як краще сканувати") { showScanRules() }
         if (mesh != null) {
             button("🧊 Показати 3D-кімнату") { openRoom3d() }
+            button("📤 Надіслати виміри сітки") { shareGrid() }
             button("🗑️ Стерти сітку") {
                 AlertDialog.Builder(this).setTitle("Стерти сітку?").setMessage("Доведеться сканувати заново. Точки й мітки лишаться.")
                     .setPositiveButton("Стерти") { _, _ ->
@@ -1036,8 +1096,31 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             return
         }
         if (!ready()) return
+        val known = tracker.markers[overlay.probe]
+        if (known != null) {
+            val only = tracker.markers.size == 1
+            AlertDialog.Builder(this).setTitle("Мітка ${known.id} уже на карті")
+                .setMessage(
+                    "Щуп переставляють з місця на місце, а ця мітка записана на карті як нерухома. Якщо її зрушити, робот загубиться.\n\n" +
+                        if (only) "Це єдина мітка на карті! Без неї точки, периметр і сітка наступного разу пропадуть. Спершу повісь назавжди іншу мітку і покажи її камері."
+                        else "Прибрати її з карти і зробити щупом?"
+                )
+                .setPositiveButton(if (only) "Все одно прибрати" else "Прибрати з карти") { _, _ ->
+                    tracker.markers.remove(known.id)
+                    store.save(tracker)
+                    beginScan()
+                }
+                .setNeutralButton("Інший щуп") { _, _ -> chooseProbe { startScan() } }
+                .setNegativeButton("Без щупа") { _, _ -> beginScan() }.show()
+        } else beginScan()
+    }
+
+    private fun beginScan() {
         val go = {
             closeEditor()
+            coach.reset()
+            probeFinder.reset()
+            probeCount = 0
             looseBefore = gridLoose
             if (gridLoose) {
                 gridLoose = false
@@ -1061,6 +1144,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 .setMessage("Без мітки сітка працюватиме, доки відкритий цей екран. Наступного разу вона не стане на своє місце. Краще спершу покажи камері хоч одну мітку." + if (gridLoose && mesh != null) "\n\nСтара сітка заміниться новою." else "")
                 .setPositiveButton("Сканувати все одно") { _, _ -> go() }.setNegativeButton("Покажу мітку", null).show()
         } else go()
+    }
+
+    private fun showScanRules() {
+        AlertDialog.Builder(this).setTitle("💡 Як краще сканувати").setMessage(
+            "1. Увімкни все світло, розсунь темні кутки.\n" +
+                "2. Спершу покажи камері мітку, що висить назавжди.\n" +
+                "3. Іди боком уздовж стін, за 1-2,5 м від них. Не крутись на місці: відстань видно лише в русі.\n" +
+                "4. Веди повільно, як пензлем: знизу вгору, аж вище 1,5 м. Так стіна не сплутається з меблями.\n" +
+                "5. Кожен предмет обійди з двох-трьох боків.\n" +
+                "6. Сірі квадратики - невідоме: підійди й проскануй ще.\n" +
+                "7. Гола стіна, білі двері, глянець: приклади мітку-щуп, потримай секунду до сигналу. Дві мітки на одній стіні заповнюють усе між ними.\n" +
+                "8. Дзеркало й скло камера не бачить або бачить хибно. Їх краще завісити.\n" +
+                "9. Хай люди й тварини вийдуть. Хто пройшов - зникне, коли глянеш туди ще раз.\n" +
+                "10. Закінчи там, де почав, і ще раз покажи мітку."
+        ).setPositiveButton("Добре", null).show()
     }
 
     private fun setPlanes(mode: Config.PlaneFindingMode) {
@@ -1627,7 +1725,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             Ask.WHAT_MARKER -> {
                 val now = SystemClock.elapsedRealtime()
                 val s = seen.values.filter { now - it.ms < 1500 }.minByOrNull { it.distance }
-                answer(if (s == null) "Міток у кадрі не бачу." else "Це ${tracker.markers[s.id]?.name ?: "нова мітка ${s.id}"}, до неї ${Commands.meters(s.distance)}.")
+                answer(if (s == null) "Міток у кадрі не бачу." else "Це ${tracker.markers[s.id]?.name ?: if (isProbe(s.id)) "мітка-щуп" else "нова мітка ${s.id}"}, до неї ${Commands.meters(s.distance)}.")
             }
             Ask.PARK_ON, Ask.PARK_OFF -> {
                 setPark(h.ask == Ask.PARK_ON)
@@ -1933,7 +2031,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             val n = p.centerPose.yAxis
             if (points.size < 3) null
             else Scan.Face(
-                if (p.type == Plane.Type.VERTICAL) Scan.Kind.WALL else Scan.Kind.FLAT,
+                p.type == Plane.Type.VERTICAL,
                 frame.turn(Vec(n[0].toDouble(), n[1].toDouble(), n[2].toDouble())), points
             )
         }
@@ -2120,6 +2218,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         worker.execute {
             try {
+                if (recording) judge(depth, sure)
                 if (fresh && scanning) {
                     scan.addDepth(w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, toMap)
                 }
@@ -2137,11 +2236,37 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         return true
     }
 
+    /** Для порад: скільки точок знімка певні та чи не задалеко ми. */
+    private fun judge(depth: ShortArray, sure: ByteArray) {
+        var good = 0
+        var all = 0
+        var sum = 0.0
+        for (i in depth.indices step 7) {
+            all++
+            if ((sure[i].toInt() and 0xFF) < Scan.SURE) continue
+            good++
+            sum += (depth[i].toInt() and 0xFFFF) / 1000.0
+        }
+        val share = good.toDouble() / maxOf(1, all)
+        val far = if (good > 20) sum / good else 0.0
+        runOnUiThread { coach.onDepth(share, far) }
+    }
+
     // ==================== Головний потік ====================
 
     private fun onSights(sights: List<MarkerSight>) {
         for (s in sights) {
             seen[s.id] = s
+            if (isProbe(s.id)) {
+                // щуп ходить по кімнаті, тому до карти й до розрахунку місця його не пускаємо
+                if (scanning) probeFinder.onSight(s, tracker.frame)?.let { p ->
+                    probeCount++
+                    beeper.go()
+                    say("📌 $probeCount: " + (if (p.upright) "стіну" else "рівну поверхню") + " записано. Переставляй мітку далі")
+                    worker.execute { if (scanning) scan.addProbe(p) }
+                }
+                continue
+            }
             val added = tracker.onSight(s) ?: continue
             store.save(tracker)
             say("Записав нову мітку ${added.id}" + if (added.floor) " (на підлозі)" else " (на стіні)")
@@ -2210,10 +2335,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             !tracker.located && visible.isNotEmpty() -> "Бачу мітку. Підійди ближче, до 2 м"
             !tracker.located -> "Покажи камері будь-яку мітку з карти"
             visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема"
-            else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: "нова ${it.id}" }
+            else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: if (isProbe(it.id)) "щуп" else "нова ${it.id}" }
         }
         if (parked) lines += "🅿️ Стоянка, ${pace.parkPerMinute} кадрів за хвилину. Торкнись екрана - відео стане плавним"
-        if (scanning) lines += "⏺ Сканую: $scanText. Веди телефоном повільно, за 1-3 м від предметів" + if (hasDepth) "" else ". Цей телефон бачить окремі точки: візерунки, краї, меблі. Голу стіну - погано"
+        if (scanning) lines += "⏺ " + (coach.onPose(shot.world, shot.direction, now)?.let { "👉 $it" } ?: "Добре, сканую далі") +
+            if (hasDepth) "" else ". Цей телефон бачить лише окремі точки"
         val near = obstacle
         if (parkOn) lines += when {
             tracker.floorY == null -> "Парктронік: ще не бачу підлоги"
@@ -2222,7 +2348,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             near == null -> "Парктронік: перешкод не бачу"
             else -> String.format(Locale.US, "Парктронік: перешкода за %.0f см", near * 100)
         }
-        status.text = lines.joinToString("\n")
+        val all = SpannableStringBuilder(lines.joinToString("\n"))
+        if (scanning || orbit != null) all.append("\n").append(scanText)
+        status.text = all
 
         val goal = target
         if (goal == null || !tracker.located || overlay.edit != Edit.NONE) {
@@ -2260,7 +2388,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         setPadding(dp(20), dp(8), dp(20), dp(8))
     }
 
-    private fun small(s: String) = TextView(this).apply {
+    private fun small(s: CharSequence) = TextView(this).apply {
         text = s
         textSize = 13f
         setPadding(0, dp(6), 0, dp(6))

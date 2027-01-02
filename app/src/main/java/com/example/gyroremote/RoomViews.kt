@@ -73,6 +73,9 @@ class RoomOverlay(context: Context) : View(context) {
     var redCm = 40
     var yellowCm = 100
 
+    /** Номер мітки-щупа: вона переставна й на карту не пишеться. */
+    var probe = -1
+
     /** Висота кнопок унизу екрана, пікселі. */
     var buttons = 0
 
@@ -240,7 +243,7 @@ class RoomOverlay(context: Context) : View(context) {
             stroke.strokeWidth = 3 * d
             stroke.color = GREEN
             canvas.drawCircle(x, y, 10 * d, stroke)
-            val name = t.markers[s.id]?.name ?: "нова ${s.id}"
+            val name = t.markers[s.id]?.name ?: if (s.id == probe) "щуп" else "нова ${s.id}"
             tag(canvas, String.format(Locale.US, "%s  %.1f м", name, s.distance), x, y + 16 * d, GREEN)
         }
         if (!t.located) return

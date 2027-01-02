@@ -19,38 +19,60 @@ class ScanTest {
     private val h = 90
     private val f = 118.0
     private val tilt = 0.5                                    // кімната повернута відносно карти
+    private val frame = MapFrame(0.0, Vec(0.0, 0.0, 0.0))
 
-    // кімната 4 на 3 м; у ній стіл і кругла ваза
-    private val vase = Vec(3.0, 0.0, 2.2)
+    // кімната 4 на 3 м: стіл, кругла ваза, тумба в кутку, штора на стіні z = 3
+    private val vase = Vec(3.0, 0.0, 2.0)
     private val radius = 0.22
 
     private fun room(p: Vec) = p.turned(-tilt)
     private fun map(p: Vec) = p.turned(tilt)
+    private fun curtain(x: Double) = 2.86 + 0.05 * sin(2 * PI * x / 0.24)
 
     /** Відстань уздовж променя до найближчого предмета; промінь у координатах кімнати. */
-    private fun ray(o: Vec, d: Vec): Double {
+    private fun ray(o: Vec, d: Vec, withCup: Boolean): Double {
         var best = 99.0
         fun hit(t: Double, ok: (Vec) -> Boolean) {
             if (t > 0.05 && t < best && ok(o + d * t)) best = t
         }
         if (d.y < 0) hit(-o.y / d.y) { true }
-        if (d.y < 0) hit((0.7 - o.y) / d.y) { it.x in 0.8..1.8 && it.z in 1.9..2.6 }               // стіл
         hit((0.0 - o.x) / d.x) { true }
         hit((4.0 - o.x) / d.x) { true }
         hit((0.0 - o.z) / d.z) { true }
         hit((3.0 - o.z) / d.z) { true }
-        val a = d.x * d.x + d.z * d.z
-        val b = (o.x - vase.x) * d.x + (o.z - vase.z) * d.z
-        val c = (o.x - vase.x) * (o.x - vase.x) + (o.z - vase.z) * (o.z - vase.z) - radius * radius
-        val q = b * b - a * c
-        if (q > 0) hit((-b - sqrt(q)) / a) { it.y < 0.8 }
+        if (d.y < 0) hit((0.7 - o.y) / d.y) { it.x in 0.8..1.8 && it.z in 1.7..2.4 }               // стіл
+        // тумба 60 на 50, висота 50 см
+        if (d.y < 0) hit((0.5 - o.y) / d.y) { it.x < 0.6 && it.z < 0.5 }
+        hit((0.6 - o.x) / d.x) { it.z < 0.5 && it.y < 0.5 }
+        hit((0.5 - o.z) / d.z) { it.x < 0.6 && it.y < 0.5 }
+        fun tube(c: Vec, r: Double, low: Double, high: Double) {
+            val a = d.x * d.x + d.z * d.z
+            val b = (o.x - c.x) * d.x + (o.z - c.z) * d.z
+            val k = (o.x - c.x) * (o.x - c.x) + (o.z - c.z) * (o.z - c.z) - r * r
+            val q = b * b - a * k
+            if (q > 0) hit((-b - sqrt(q)) / a) { it.y in low..high }
+        }
+        tube(vase, radius, 0.0, 0.8)
+        if (withCup) tube(Vec(2.0, 0.0, 0.6), 0.25, 0.0, 1.7)                                       // людина, яка потім піде
+        if (d.z > 0) {
+            var t = (2.80 - o.z) / d.z
+            val end = (2.92 - o.z) / d.z
+            while (t < end && t < best) {
+                val p = o + d * t
+                if (p.x !in 1.6..3.6 || p.y > 1.9) break
+                if (p.z > curtain(p.x)) {
+                    best = t
+                    break
+                }
+                t += 0.008
+            }
+        }
         return best
     }
 
-    private fun scan(): Scan {
-        val s = Scan()
-        val rnd = Random(6)
-        for (k in 0 until 260) {
+    private fun scan(s: Scan, from: Int, to: Int, person: Boolean) {
+        val rnd = Random(6L + from)
+        for (k in from until to) {
             val t = k * 0.049
             val eye = Vec(2.0 + 0.9 * cos(t), 1.2, 1.4 + 0.6 * sin(t))
             val yaw = k * 0.37
@@ -68,70 +90,173 @@ class ScanTest {
                 )
             )
             val depth = ShortArray(w * h)
+            val sure = ByteArray(w * h) { -1 }
+            val drift = 1 + rnd.nextGaussian() * 0.008               // увесь знімок трохи ближче чи далі
             for (v in 0 until h) for (u in 0 until w) {
                 val d = room(pose.direction(Vec((u - 80) / f, (v - 45) / f, 1.0)))
-                val z = ray(eye, d)
-                depth[v * w + u] = if (z > 8) 0 else (z * 1000 * (1 + rnd.nextGaussian() * 0.004)).toInt().toShort()
+                val z = ray(eye, d, person) * drift * (1 + rnd.nextGaussian() * 0.004)
+                val i = v * w + u
+                depth[i] = if (z > 8) 0 else (z * 1000).toInt().toShort()
+                if (rnd.nextInt(60) == 0) depth[i] = (300 + rnd.nextInt(2500)).toShort()            // хибні точки
+                if (rnd.nextInt(10) == 0) sure[i] = 20
             }
-            s.addDepth(w, h, depth, null, f, f, 80.0, 45.0, pose, MapFrame(0.0, Vec(0.0, 0.0, 0.0)))
+            s.addDepth(w, h, depth, sure, f, f, 80.0, 45.0, pose, frame)
         }
-        return s
     }
 
-    private fun check(s: Scan, title: String) {
-        var floor = 0; var floorOk = 0; var wall = 0; var wallOk = 0; var round = 0; var roundOk = 0; var table = 0; var tableOk = 0
-        for (c in s.solid()) {
-            val p = room(c.middle)
-            val toVase = hypot(p.x - vase.x, p.z - vase.z)
-            when {
-                p.y < 0.06 && toVase > 0.5 && p.x in 0.3..3.7 && p.z in 0.3..2.7 -> { floor++; if (c.kind == Scan.Kind.FLAT) floorOk++ }
-                abs(p.y - 0.7) < 0.06 && p.x in 0.95..1.65 && p.z in 2.05..2.45 -> { table++; if (c.kind == Scan.Kind.FLAT) tableOk++ }
-                toVase < 0.3 && p.y in 0.2..0.7 -> { round++; if (c.kind == Scan.Kind.ROUND) roundOk++ }
-                (p.x < 0.08 || p.x > 3.92 || p.z < 0.08) && p.y in 0.3..1.6 && p.x !in 0.1..0.4 -> { wall++; if (c.kind == Scan.Kind.WALL) wallOk++ }
-            }
+    private fun flat(x0: Double, x1: Double, z0: Double, z1: Double, y: Double) =
+        Scan.Face(false, Vec(0.0, 1.0, 0.0), listOf(Vec(x0, y, z0), Vec(x1, y, z0), Vec(x1, y, z1), Vec(x0, y, z1)).map { map(it) })
+
+    /** Що насправді в цьому місці кімнати; null - край чи стик, там не судимо. */
+    private fun truth(p: Vec): Set<Scan.Kind>? {
+        val toVase = hypot(p.x - vase.x, p.z - vase.z)
+        return when {
+            abs(toVase - radius) < 0.06 && p.y in 0.15..0.7 -> setOf(Scan.Kind.ROUND)
+            toVase < 0.4 -> null
+            p.y < 0.05 && p.x in 0.8..3.8 && p.z in 0.2..2.6 -> setOf(Scan.Kind.FLOOR)
+            abs(p.y - 0.7) < 0.05 && p.x in 0.9..1.7 && p.z in 1.8..2.3 -> setOf(Scan.Kind.TABLE)
+            abs(p.y - 0.5) < 0.05 && p.x in 0.1..0.5 && p.z in 0.1..0.4 -> setOf(Scan.Kind.LOW)
+            abs(p.x - 0.6) < 0.05 && p.y in 0.1..0.4 && p.z in 0.1..0.4 || abs(p.z - 0.5) < 0.05 && p.y in 0.1..0.4 && p.x in 0.1..0.5 -> setOf(Scan.Kind.SIDE)
+            p.x > 3.93 && p.y in 0.15..1.5 && p.z in 0.2..2.6 || p.z < 0.07 && p.y in 0.15..1.5 && p.x in 0.8..3.8 -> setOf(Scan.Kind.WALL)
+            p.z in 2.78..2.95 && p.y in 0.2..1.5 && p.x in 1.8..3.4 -> setOf(Scan.Kind.UNEVEN)
+            else -> null
         }
-        println("$title: підлога $floorOk/$floor, стіл $tableOk/$table, стіни $wallOk/$wall, кругле $roundOk/$round")
-        assertTrue("підлога", floor > 200 && floorOk > floor * 0.97)
-        assertTrue("стіл", table > 10 && tableOk > table * 0.9)
-        assertTrue("стіни", wall > 200 && wallOk > wall * 0.95)
-        assertTrue("кругле", round > 10 && roundOk > round * 0.8)
+    }
+
+    private fun check(t: Scan.Tiles, title: String, waves: Boolean = true) {
+        val all = HashMap<Scan.Kind, IntArray>()
+        val wrong = HashMap<String, Int>()
+        for (i in 0 until t.n) {
+            val right = truth(room(t.place(i))) ?: continue
+            val k = t.kindOf(i)
+            if (k == Scan.Kind.UNKNOWN) continue
+            val c = all.getOrPut(right.first()) { IntArray(2) }
+            c[1]++
+            if (k in right) c[0]++ else wrong.merge("${right.first()}>$k", 1, Int::plus)
+        }
+        println("$title: " + all.entries.sortedBy { it.key }.joinToString { "${it.key} ${it.value[0]}/${it.value[1]}" } + "  помилки: $wrong")
+        for (k in listOf(Scan.Kind.FLOOR, Scan.Kind.TABLE, Scan.Kind.LOW, Scan.Kind.SIDE, Scan.Kind.WALL, Scan.Kind.ROUND) + if (waves) listOf(Scan.Kind.UNEVEN) else emptyList()) {
+            val c = all[k] ?: IntArray(2)
+            val need = when (k) {
+                Scan.Kind.UNEVEN, Scan.Kind.SIDE -> 0.6
+                Scan.Kind.ROUND -> 0.75
+                else -> 0.95
+            }
+            assertTrue("$k ${c[0]} з ${c[1]}", c[1] > 20 && c[0] >= c[1] * need)
+        }
     }
 
     @Test
     fun coloursAreRight() {
-        val s = scan()
-        check(s, "скан")
+        val s = Scan()
+        // ARCore домалював підлогу далеко за стіну і ще одну площину в повітрі посеред кімнати
+        s.addFaces(listOf(flat(0.2, 6.5, 0.2, 2.8, 0.0), flat(1.9, 2.6, 0.9, 1.6, 0.55)))
+        scan(s, 0, 40, true)
+        s.tiles()
+        scan(s, 40, 300, false)
+        val began = System.nanoTime()
+        val t = s.tiles()
+        val mesh = s.mesh(t)
+        println("квадратиків ${t.n}, мс ${(System.nanoTime() - began) / 1_000_000}")
+        assertEquals(t.n * 120, mesh.data.capacity())
+        check(t, "скан")
+
+        var ghosts = 0
+        var person = 0
+        var beyond = 0
+        for (i in 0 until t.n) {
+            val p = room(t.place(i))
+            if (p.x in 1.9..2.6 && p.z in 0.9..1.6 && p.y in 0.4..0.7) ghosts++
+            if (hypot(p.x - 2.0, p.z - 0.6) < 0.35 && p.y in 0.2..1.6) person++
+            if (p.x > 4.3) {
+                beyond++
+                assertEquals(Scan.Kind.UNKNOWN, t.kindOf(i))     // за стіною не бачили: сіре
+            }
+        }
+        println("привидів $ghosts, від людини $person, сірих за стіною $beyond")
+        assertTrue("площина в повітрі зникла: $ghosts", ghosts < 15)
+        assertTrue("людина зникла: $person", person < 25)
+        assertTrue(beyond > 500)
+
         // файл зберігає те саме
         val out = ByteArrayOutputStream()
         s.write(out)
-        val t = Scan()
-        assertTrue(t.read(ByteArrayInputStream(out.toByteArray())))
-        assertEquals(s.solid().size, t.solid().size)
-        check(t, "з файлу (${out.size() / 1024} КБ)")
-        assertTrue(!Scan().read(ByteArrayInputStream(byteArrayOf(1, 2, 3))))
-        val m = s.mesh()
-        assertTrue(m.lines.values.sumOf { it.size } > 10_000 && m.radius in 2.0..4.0)
+        val r = Scan()
+        assertTrue(r.read(ByteArrayInputStream(out.toByteArray())))
+        val again = r.tiles()
+        check(again, "з файлу, ${out.size() / 1024} КБ")
+        assertTrue("${t.n} ${again.n}", abs(t.n - again.n) < t.n * 0.03)
+        // дрібніший квадратик: дірок не стає
+        r.resize(0.03)
+        check(r.tiles(), "поділене на 3 см", false)
+        r.resize(0.10)
+        assertTrue(r.tiles().n in 500 until again.n)
     }
 
     @Test
-    fun facesMergeAndHideCells() {
+    fun fineTiles() {
+        val s = Scan(0.03)
+        scan(s, 0, 260, false)
+        check(s.tiles(), "відразу по 3 см")
+    }
+
+    @Test
+    fun rowsFollowWalls() {
         val s = Scan()
-        fun flat(x0: Double, x1: Double, y: Double) = Scan.Face(
-            Scan.Kind.FLAT, Vec(0.0, 1.0, 0.0), listOf(Vec(x0, y, 0.0), Vec(x1, y, 0.0), Vec(x1, y, 2.0), Vec(x0, y, 2.0))
-        )
-        s.addFaces(listOf(flat(0.0, 1.0, 0.0)))
-        s.addFaces(listOf(flat(0.0, 3.0, 0.02)))              // та сама підлога, видно більше
+        scan(s, 0, 200, false)
+        val t = s.tiles()
+        // квадратики стін дивляться рівно вздовж осей кімнати
+        var off = 0
+        var n = 0
+        for (i in 0 until t.n) if (t.kindOf(i) == Scan.Kind.WALL) {
+            n++
+            val d = room(Vec(t.dir[i * 3].toDouble(), t.dir[i * 3 + 1].toDouble(), t.dir[i * 3 + 2].toDouble()))
+            if (maxOf(abs(d.x), abs(d.z)) < 0.9995) off++
+        }
+        println("рівних стін ${n - off}/$n")
+        assertTrue(n > 1000 && off < n * 0.1)
+    }
+
+    /** Сітка з версій 3.0-3.1 відкривається, кубики 10 см діляться на дрібні без дірок. */
+    @Test
+    fun opensOldFile() {
+        val out = ByteArrayOutputStream()
+        java.io.DataOutputStream(java.util.zip.GZIPOutputStream(out)).use { o ->
+            fun vec(x: Double, y: Double, z: Double) = listOf(x, y, z).forEach { o.writeFloat(it.toFloat()) }
+            o.writeInt(0x474E3031)
+            o.writeInt(0)
+            o.writeInt(400)
+            for (i in 0 until 400) {
+                vec(0.05 + 0.1 * (i % 20), 0.01, 0.05 + 0.1 * (i / 20))
+                vec(0.0, 1.0, 0.0)
+            }
+            o.writeInt(1)
+            o.writeByte(2)
+            vec(0.5, 0.9, 0.5)
+            vec(1.0, 0.0, 0.0)
+        }
+        val s = Scan()
+        assertTrue(s.read(ByteArrayInputStream(out.toByteArray())))
+        val t = s.tiles()
+        val kinds = (0 until t.n).groupingBy { t.kindOf(it) }.eachCount()
+        assertEquals(1600, kinds[Scan.Kind.FLOOR])
+        assertEquals(1, kinds[Scan.Kind.ROUND])
+    }
+
+    @Test
+    fun facesMerge() {
+        val s = Scan()
+        s.addFaces(listOf(flat(0.0, 1.0, 0.0, 1.0, 0.0)))
+        s.addFaces(listOf(flat(0.0, 3.0, 0.0, 2.0, 0.02)))
         assertEquals(1, s.faces.size)
-        assertTrue(abs(s.faces[0].area - 6.0) < 0.01)
-        s.addFaces(listOf(flat(0.0, 1.5, 0.7)))               // стіл окремо
+        s.addFaces(listOf(flat(0.2, 0.9, 0.0, 0.8, 0.0)))            // менша не заступає більшу
+        assertEquals(6.0, s.faces[0].area, 0.01)
+        s.addFaces(listOf(flat(0.0, 1.0, 0.0, 1.0, 0.72)))           // стіл над підлогою - окремо
         assertEquals(2, s.faces.size)
-        s.addFaces(listOf(flat(0.0, 1.0, 0.01)))              // менший шматок підлоги нічого не псує
-        assertEquals(2, s.faces.size)
-        assertTrue(s.faces.any { abs(it.area - 6.0) < 0.01 })
-        val wall = Scan.Face(Scan.Kind.WALL, Vec(0.0, 0.0, 1.0), listOf(Vec(0.0, 0.0, 0.0), Vec(2.0, 0.0, 0.0), Vec(2.0, 2.0, 0.0), Vec(0.0, 2.0, 0.0)))
-        assertTrue(wall.covers(Vec(1.0, 1.0, 0.0)) && !wall.covers(Vec(3.0, 1.0, 0.0)) && abs(wall.area - 4) < 0.01)
-        // лінії сітки не виходять за край
-        val l = s.mesh().lines.getValue(Scan.Kind.FLAT)
-        for (i in l.indices step 3) assertTrue("${l[i]}", l[i] in -0.01f..3.01f && l[i + 2] in -0.01f..2.01f)
+        // без карти глибини віримо площинам: підлога і стіл, нічого сірого
+        val t = s.tiles()
+        val kinds = (0 until t.n).groupingBy { t.kindOf(it) }.eachCount()
+        assertEquals(setOf(Scan.Kind.FLOOR, Scan.Kind.TABLE), kinds.keys)
+        assertEquals(6.0 / 0.0025, kinds.getValue(Scan.Kind.FLOOR).toDouble(), 250.0)
     }
 }

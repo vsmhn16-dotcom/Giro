@@ -1,93 +1,99 @@
 package com.example.gyroremote
 
 import android.opengl.GLES20
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
 
-/** Малює 3D-сітку кімнати: кожен вид поверхні своїм кольором. Викликати лише з потоку GL. */
+/** Малює сітку кімнати: напівпрозорі кольорові квадратики з яскравим краєм. Лише з потоку GL. */
 class GridPicture {
-    companion object {
-        // горизонтальне - бірюзове, вертикальне - фіолетове, кругле - помаранчеве
-        val COLORS = mapOf(
-            Scan.Kind.FLAT to 0xFF2EE6A6.toInt(), Scan.Kind.WALL to 0xFFB57BFF.toInt(), Scan.Kind.ROUND to 0xFFFFA726.toInt()
-        )
-    }
-
-    private class Part(val data: FloatBuffer, val count: Int, val mode: Int, val kind: Scan.Kind)
-
     private var program = 0
-    private var parts = listOf<Part>()
+    private var buffer = 0
     private var shown: Scan.Mesh? = null
 
     fun create() {
         program = GLES20.glCreateProgram()
-        GLES20.glAttachShader(program, shader(GLES20.GL_VERTEX_SHADER, 
-            "uniform mat4 m; uniform vec3 e; attribute vec3 p; attribute vec3 n; varying float s;" +
-                "void main() { gl_Position = m * vec4(p, 1.0); s = dot(n, e - p); }"))
-        GLES20.glAttachShader(program, shader(GLES20.GL_FRAGMENT_SHADER, 
-            "precision mediump float; uniform vec4 c; uniform float h; varying float s;" +
-                "void main() { if (h > 0.5 && s < 0.0) discard; gl_FragColor = c; }"))
+        GLES20.glAttachShader(program, shader(GLES20.GL_VERTEX_SHADER, """
+            uniform mat4 m; uniform vec3 e;
+            attribute vec3 p; attribute vec4 n; attribute vec4 k;
+            varying float s; varying vec3 color; varying vec2 uv;
+            void main() {
+                gl_Position = m * vec4(p, 1.0);
+                s = dot(n.xyz, e - p);
+                color = k.rgb;
+                uv = vec2(n.w, k.w);
+            }"""))
+        // край квадратика - щонайменше півтора пікселя, щоб сітку було видно й здалеку
+        GLES20.glAttachShader(program, shader(GLES20.GL_FRAGMENT_SHADER, """
+            #extension GL_OES_standard_derivatives : enable
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            uniform float a; uniform float h;
+            varying float s; varying vec3 color; varying vec2 uv;
+            void main() {
+                if (h > 0.5 && s < 0.0) discard;
+                float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+                float line = 1.0 - step(0.06, edge);
+                #ifdef GL_OES_standard_derivatives
+                float w = max(fwidth(uv.x), fwidth(uv.y));
+                line = max(line, 1.0 - smoothstep(0.8 * w, 1.8 * w, edge)) * (1.0 - 0.6 * smoothstep(0.12, 0.35, w));
+                #endif
+                gl_FragColor = vec4(color, a * mix(0.34, 1.0, line));
+            }"""))
         GLES20.glLinkProgram(program)
+        val b = IntArray(1)
+        GLES20.glGenBuffers(1, b, 0)
+        buffer = b[0]
         shown = null
     }
 
     private fun shader(type: Int, code: String): Int {
         val s = GLES20.glCreateShader(type)
-        GLES20.glShaderSource(s, code)
+        GLES20.glShaderSource(s, code.trimIndent())
         GLES20.glCompileShader(s)
         return s
     }
-
-    private fun buffer(v: FloatArray): FloatBuffer =
-        ByteBuffer.allocateDirect(v.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-            put(v)
-            position(0)
-        }
 
     /**
      * matrix - з карти на екран; alpha - 0..1. eye - звідки дивимось збоку: тоді стіни,
      * повернуті до нас спиною, ховаємо, як у ляльковому будинку. null - ми всередині кімнати.
      */
     fun draw(mesh: Scan.Mesh, matrix: FloatArray, alpha: Float, eye: Vec? = null) {
-        if (mesh !== shown) {
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, buffer)
+        if (mesh !== shown) {                                // нова сітка один раз їде у відеокарту
             shown = mesh
-            parts = mesh.fills.map { Part(buffer(it.value), it.value.size / 6, GLES20.GL_TRIANGLES, it.key) } +
-                mesh.lines.map { Part(buffer(it.value), it.value.size / 6, GLES20.GL_LINES, it.key) }
+            mesh.data.position(0)
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, mesh.vertices * 20, mesh.data, GLES20.GL_STATIC_DRAW)
         }
         GLES20.glUseProgram(program)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "m"), 1, false, matrix, 0)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "h"), if (eye == null) 0f else 1f)
         GLES20.glUniform3f(GLES20.glGetUniformLocation(program, "e"), (eye?.x ?: 0.0).toFloat(), (eye?.y ?: 0.0).toFloat(), (eye?.z ?: 0.0).toFloat())
-        val color = GLES20.glGetUniformLocation(program, "c")
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "a"), alpha)
         val p = GLES20.glGetAttribLocation(program, "p")
         val n = GLES20.glGetAttribLocation(program, "n")
-        GLES20.glEnable(GLES20.GL_BLEND)
-        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-        // ближчі стіни закривають дальні: спершу пишемо глибину заливки, трохи відсунувши її від ліній
+        val k = GLES20.glGetAttribLocation(program, "k")
+        GLES20.glVertexAttribPointer(p, 3, GLES20.GL_FLOAT, false, 20, 0)
+        GLES20.glVertexAttribPointer(n, 4, GLES20.GL_BYTE, true, 20, 12)
+        GLES20.glVertexAttribPointer(k, 4, GLES20.GL_UNSIGNED_BYTE, true, 20, 16)
+        for (i in listOf(p, n, k)) GLES20.glEnableVertexAttribArray(i)
+
+        // спершу лише глибина, потім колір: видно тільки найближчу поверхню, без каші з дальніх
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthFunc(GLES20.GL_LEQUAL)
         GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT)
-        GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL)
-        GLES20.glPolygonOffset(1.5f, 2f)
-        GLES20.glLineWidth(3f)
-        GLES20.glEnableVertexAttribArray(p)
-        GLES20.glEnableVertexAttribArray(n)
-        for (part in parts) {
-            if (part.count == 0) continue
-            val c = COLORS.getValue(part.kind)
-            val a = if (part.mode == GLES20.GL_LINES) alpha else alpha * 0.22f
-            GLES20.glUniform4f(color, (c shr 16 and 255) / 255f, (c shr 8 and 255) / 255f, (c and 255) / 255f, a)
-            part.data.position(0)
-            GLES20.glVertexAttribPointer(p, 3, GLES20.GL_FLOAT, false, 24, part.data)
-            part.data.position(3)
-            GLES20.glVertexAttribPointer(n, 3, GLES20.GL_FLOAT, false, 24, part.data)
-            GLES20.glDrawArrays(part.mode, 0, part.count)
-        }
-        GLES20.glDisableVertexAttribArray(p)
-        GLES20.glDisableVertexAttribArray(n)
-        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glColorMask(false, false, false, false)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertices)
+        GLES20.glColorMask(true, true, true, true)
+        GLES20.glDepthMask(false)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertices)
+
+        GLES20.glDepthMask(true)
         GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        for (i in listOf(p, n, k)) GLES20.glDisableVertexAttribArray(i)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)       // картинка камери малюється без буфера
     }
 }

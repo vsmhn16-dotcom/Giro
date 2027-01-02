@@ -47,6 +47,10 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 dependencies {
@@ -65,6 +69,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.openpnp:opencv:4.9.0-0")
+    // відкриває екрани без телефона: щоб APK, який падає відразу, не вийшов
+    testImplementation("org.robolectric:robolectric:4.13")
 }
 
 tasks.withType<Test> {

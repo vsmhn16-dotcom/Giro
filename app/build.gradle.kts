@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.gyroremote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "4.3"
+        versionCode = 17
+        versionName = "4.4"
         // лише 64-бітні телефони: інакше APK був би втричі більший
         ndk { abiFilters += "arm64-v8a" }
     }

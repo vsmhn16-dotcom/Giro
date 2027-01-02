@@ -1345,7 +1345,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         lassoHint = null
         lassoEdges = emptyList()
         risen = emptyList()
-        overlay.lassoTrail = emptyList()
+        // карту відкривають і тоді, коли екрана ще нема
+        if (::overlay.isInitialized) overlay.lassoTrail = emptyList()
     }
 
     private fun onLasso(down: Boolean) {

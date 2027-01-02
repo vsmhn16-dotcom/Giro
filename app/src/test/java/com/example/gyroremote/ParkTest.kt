@@ -64,12 +64,12 @@ class ParkTest {
     @Test
     fun rule() {
         val r = ParkRule()
-        assertEquals(1.0, r.clearance(null))
-        assertEquals(1.0, r.clearance(1.5))
-        assertEquals(0.5, r.clearance(0.8))
-        assertEquals(0.0, r.clearance(0.35))
-        assertEquals(0.0, r.clearance(0.45))         // на самій межі не смикаємось
-        assertEquals(0.5, r.clearance(0.6))
+        assertEquals(1.0, r.clearance(null), 1e-9)
+        assertEquals(1.0, r.clearance(1.5), 1e-9)
+        assertEquals(0.5, r.clearance(0.8), 1e-9)
+        assertEquals(0.0, r.clearance(0.35), 1e-9)
+        assertEquals(0.0, r.clearance(0.45), 1e-9)         // на самій межі не смикаємось
+        assertEquals(0.5, r.clearance(0.6), 1e-9)
     }
 
     /** Лінія на підлозі лишається на підлозі, коли робот хитається. */
@@ -90,9 +90,9 @@ class ParkTest {
         }
         val p = ParkLines()
         p.move(0, Spot(0.2f, 0.9f), true)
-        assertEquals(0.8f, p.nearRight.x)
+        assertEquals(0.8f, p.nearRight.x, 1e-6f)
         p.move(3, Spot(0.6f, 0.5f), false)
-        assertEquals(0.30f, p.farLeft.x)
+        assertEquals(0.30f, p.farLeft.x, 1e-6f)
     }
 
     @Test

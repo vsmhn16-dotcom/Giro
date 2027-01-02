@@ -1845,6 +1845,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 lastFacesMs = now
                 collectFaces(s)
             }
+            if (scanning && !hasDepth && now - lastDepthMs >= DEPTH_EVERY_MS) {
+                lastDepthMs = now
+                collectDots(frame, forward)
+            }
             if (now - lastFloorMs >= FLOOR_EVERY_MS) {
                 lastFloorMs = now
                 findFloor(s, pose.ty())
@@ -1927,6 +1931,36 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 meshing.set(false)
             }
         }
+    }
+
+    /** Телефон без карти глибини: збираємо окремі 3D-точки, за якими ARCore стежить. */
+    private fun collectDots(frame: Frame, forward: Vec) {
+        val at = frame.camera.pose
+        val eye = Vec(at.tx().toDouble(), at.ty().toDouble(), at.tz().toDouble())
+        if (!movedEnough(scanEye, eye, scanTurn, forward.azimuth)) return
+        scanEye = eye
+        scanTurn = forward.azimuth
+        val ids = ArrayList<Int>()
+        val places = ArrayList<Float>()
+        frame.acquirePointCloud().use { cloud ->
+            val p = cloud.points
+            val n = cloud.ids
+            p.rewind()
+            n.rewind()
+            while (n.hasRemaining() && p.remaining() >= 4) {
+                val id = n.get()
+                val x = p.get()
+                val y = p.get()
+                val z = p.get()
+                if (p.get() < 0.3f) continue                 // ARCore сам не певен у цій точці
+                ids += id
+                places += x
+                places += y
+                places += z
+            }
+        }
+        val toMap = frameOfMap
+        worker.execute { if (scanning) scan.addDots(ids.toIntArray(), places.toFloatArray(), eye, toMap) }
     }
 
     /** Кадр камери як фото, повернуте так, як тримають телефон. */
@@ -2158,7 +2192,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: "нова ${it.id}" }
         }
         if (parked) lines += "🅿️ Стоянка, ${pace.parkPerMinute} кадрів за хвилину. Торкнись екрана - відео стане плавним"
-        if (scanning) lines += "⏺ Сканую: $scanText. Веди телефоном повільно, за 1-3 м від предметів" + if (hasDepth) "" else ". Телефон бачить лише великі рівні поверхні"
+        if (scanning) lines += "⏺ Сканую: $scanText. Веди телефоном повільно, за 1-3 м від предметів" + if (hasDepth) "" else ". Цей телефон бачить окремі точки: візерунки, краї, меблі. Голу стіну - погано"
         val near = obstacle
         if (parkOn) lines += when {
             tracker.floorY == null -> "Парктронік: ще не бачу підлоги"

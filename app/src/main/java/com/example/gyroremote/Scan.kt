@@ -25,6 +25,7 @@ class MapFrame(private val yaw: Double, private val shift: Vec) {
 /**
  * 3D-сітка кімнати. Великі рівні поверхні (підлога, стіни) - це площини, решта предметів -
  * клітинки 10 см. Три види: горизонтальне, вертикальне, кругле.
+ * Клітинки беремо з карти глибини, а на телефоні без неї - з окремих 3D-точок (Dots).
  * Без Android, щоб перевіряти тестом. Працює лише в одному потоці.
  */
 class Scan {
@@ -80,6 +81,17 @@ class Scan {
         var lastFrame = -1
         var kind = Kind.WALL
         val middle get() = sum * (1.0 / max(1, hits))
+
+        companion object {
+            /** Готова клітинка з відомим видом. */
+            fun of(middle: Vec, normal: Vec, kind: Kind) =
+                Cell(floor(middle.x / SIZE).toInt(), floor(middle.y / SIZE).toInt(), floor(middle.z / SIZE).toInt()).apply {
+                    sum = middle
+                    this.normal = normal
+                    hits = 1
+                    this.kind = kind
+                }
+        }
     }
 
     companion object {
@@ -97,13 +109,17 @@ class Scan {
 
     val faces = ArrayList<Face>()
     private val cells = HashMap<Long, Cell>()
+    private val kept = ArrayList<Cell>()                     // клітинки з точок, прочитані з файлу
+    private val dots = Dots()
     private var frame = 0
 
-    val empty get() = faces.isEmpty() && cells.isEmpty()
+    val empty get() = faces.isEmpty() && cells.isEmpty() && kept.isEmpty() && dots.empty
 
     fun clear() {
         faces.clear()
         cells.clear()
+        kept.clear()
+        dots.clear()
         frame = 0
     }
 
@@ -156,6 +172,9 @@ class Scan {
         }
     }
 
+    /** Додає 3D-точки ARCore: x, y, z підряд у світі ARCore; eye - де камера. */
+    fun addDots(ids: IntArray, xyz: FloatArray, eye: Vec, map: MapFrame) = dots.add(ids, xyz, map.toMap(eye), map)
+
     private fun put(p: Vec, n: Vec) {
         val x = floor(p.x / SIZE).toInt()
         val y = floor(p.y / SIZE).toInt()
@@ -205,7 +224,15 @@ class Scan {
             }
             c.kind = if (odd >= 3 && odd >= all * 0.3) Kind.ROUND else Kind.WALL
         }
-        return good.filter { c -> val m = c.middle; faces.none { it.off(m) < 0.09 && it.covers(m, 0.05) } }
+        return (good + rough()).filter { c -> val m = c.middle; faces.none { it.off(m) < 0.09 && it.covers(m, 0.05) } }
+    }
+
+    /** Клітинки з точок: нові й ті, що були у файлі. */
+    private fun rough(): List<Cell> {
+        val fresh = dots.cells()
+        if (kept.isEmpty()) return fresh
+        val taken = fresh.mapTo(HashSet()) { key(it.x, it.y, it.z) }
+        return fresh + kept.filter { key(it.x, it.y, it.z) !in taken }
     }
 
     private fun unit(v: Vec) = v * (1 / max(1e-9, v.length))
@@ -335,6 +362,13 @@ class Scan {
                 vec(c.middle)
                 vec(unit(c.normal))
             }
+            val rough = rough()
+            o.writeInt(rough.size)
+            for (c in rough) {
+                o.writeByte(c.kind.ordinal)
+                vec(c.middle)
+                vec(unit(c.normal))
+            }
         }
     }
 
@@ -366,6 +400,12 @@ class Scan {
                     }
                 }
                 frame = MIN_HITS
+                val nr = i.readInt()
+                if (nr !in 0..MAX_CELLS) throw IOException()
+                repeat(nr) {
+                    val kind = Kind.values()[i.readByte().toInt().coerceIn(0, 2)]
+                    kept += Cell.of(vec(), vec(), kind)
+                }
             }
             return true
         } catch (_: Exception) {

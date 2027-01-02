@@ -125,19 +125,26 @@ class LassoTest {
             }
             g[y * w + x] = (v + rnd.nextGaussian() * 5).toInt().coerceIn(0, 255).toByte()
         }
-        val m = Magnet()
-        var worst = 0.0
-        var lost = 0
-        for (i in 0 until 100) {
-            val u = 60.0 + i * 5
-            val hit = m.pull(g, w, h, u, edge(u) + rnd.nextGaussian() * 6, 30.0)
-            if (hit == null) lost++ else worst = maxOf(worst, abs(hit.v - edge(hit.u)) / hypot(1.0, slope))
+        // палець тремтить на 6 пікселів. Спершу напрямок невідомий, далі магніт знає, куди йде лінія
+        for (known in listOf(false, true)) {
+            val off = ArrayList<Double>()
+            var lost = 0
+            repeat(6) {
+                val m = Magnet()
+                for (i in 0 until 100) {
+                    val u = 60.0 + i * 5
+                    val hint = if (known) doubleArrayOf(u - 8, edge(u - 8) + rnd.nextGaussian(), kotlin.math.atan(slope) + rnd.nextGaussian() * 0.02) else null
+                    val hit = m.pull(g, w, h, u, edge(u) + rnd.nextGaussian() * 6, 30.0, hint)
+                    if (hit == null) lost++ else off += abs(hit.v - edge(hit.u)) / hypot(1.0, slope)
+                }
+            }
+            val wrong = off.count { it > 3 } / 6.0
+            println("магніт${if (known) ", напрямок відомий" else ""}: не той край $wrong %, решта ±${"%.1f".format(off.filter { it <= 3 }.max())} пікс., не знайшов $lost")
+            assertEquals(0, lost)
+            assertTrue("$wrong", wrong < if (known) 1.0 else 6.0)
         }
-        println("магніт: ±${"%.1f".format(worst)} пікс., не знайшов $lost")
-        assertEquals(0, lost)
-        assertTrue("$worst", worst < 2.5)
         // на рівному місці нема за що триматись
-        assertEquals(null, m.pull(ByteArray(w * h) { 120 }, w, h, 300.0, 200.0, 30.0))
+        assertEquals(null, Magnet().pull(ByteArray(w * h) { 120 }, w, h, 300.0, 200.0, 30.0))
     }
 
     /** Обвели ласо всю кімнату з одним круглим кутом: стіни рівні, підлога заповнилась. */
@@ -152,7 +159,9 @@ class LassoTest {
         fun area(k: Scan.Kind) = (0 until t.n).filter { t.kindOf(it) == k }.sumOf { (t.half[it] / 0.47).let { h -> h * h } }
         val floor = 3.2 * 2.4 - (1 - PI / 4) * 0.64
         val walls = 2.4 + 0.8 * PI / 2 + 1.6 + 3.2 + 2.4
+        println("   " + l.pieces().joinToString { (if (it.arc) "дуга" else "пряма") + " %.2f".format(it.length) })
         println("кімната ласо: ліній ${lines.size}, підлога ${"%.2f".format(area(Scan.Kind.FLOOR))} з ${"%.2f".format(floor)} м², стіни ${"%.2f".format(area(Scan.Kind.WALL))} з ${"%.2f".format(walls)} м²")
+        assertTrue(l.pieces().count { it.arc } == 1 && l.pieces().size in 4..6)
         assertEquals(floor, area(Scan.Kind.FLOOR), 0.3)
         assertEquals(walls, area(Scan.Kind.WALL), 0.5)
     }

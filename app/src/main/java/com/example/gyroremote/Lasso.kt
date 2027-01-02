@@ -67,7 +67,7 @@ class Magnet {
             if (hint != null) {
                 val turn = abs(Math.IEEEremainder(angle - hint[2], PI))
                 val off = -(u - sin(angle) * d - hint[0]) * sin(hint[2]) + (v + cos(angle) * d - hint[1]) * cos(hint[2])
-                k *= 1 + 0.4 * exp(-(turn / 0.12).let { it * it }) * exp(-(off / 5).let { it * it })
+                k *= 1 + 2.0 * exp(-(turn / 0.12).let { it * it }) * exp(-(off / 5).let { it * it })
             }
             return raw * k
         }
@@ -307,6 +307,29 @@ class Lasso(axis: Double? = null) {
         }
         done += Piece(false, path, eyes, ArrayList(list), from)
         start = path[1]
+        roundOff()
+    }
+
+    /** Кілька коротких прямих поспіль, що потроху звертають в один бік, - насправді дуга. */
+    private fun roundOff() {
+        fun way(p: Piece) = atan2(p.path[1].x - p.path[0].x, p.path[1].z - p.path[0].z)
+        var i = done.size - 1
+        var side = 0.0
+        while (i > 0 && done[i].let { !it.arc && it.length < 0.8 } && done[i - 1].let { !it.arc && it.length < 0.8 }) {
+            val turn = wrapAngle(way(done[i]) - way(done[i - 1]))
+            if (abs(turn) !in 0.12..1.0 || side * turn < 0) break
+            side = turn
+            i--
+        }
+        if (done.size - i < 2) return
+        val some = done.subList(i, done.size)
+        val all = some.flatMap { it.dots }
+        val r = ring(all) ?: return
+        val noise = some.maxOf { line(it.dots).rms }
+        if (r.r !in 0.15..6.0 || r.rms > max(noise * 1.3, 0.006)) return
+        start = some[0].path[0]
+        some.clear()
+        curve(all, r)
     }
 
     private fun curve(list: List<Dot>, r: Ring) {
@@ -317,7 +340,7 @@ class Lasso(axis: Double? = null) {
         for (i in 1 until list.size) turn += wrapAngle(angle(list[i]) - angle(list[i - 1]))
         val n = max(2, ceil(abs(turn) * r.r / 0.2).toInt())
         val path = (0..n).map { Vec(r.x + sin(from + turn * it / n) * r.r, 0.0, r.z + cos(from + turn * it / n) * r.r) }.toMutableList()
-        start?.let { if (it.floorDistance(path[0]) < 0.08) path[0] = it }
+        start?.let { if (it.floorDistance(path[0]) < 0.12) path[0] = it }
         done += Piece(true, path, eyes)
         start = path.last()
     }

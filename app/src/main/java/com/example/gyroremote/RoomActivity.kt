@@ -196,6 +196,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private var question: (() -> Unit)? = null            // що зробити після «так»
     private var questionUntil = 0L
     private var heardLabel: TextView? = null
+    private var modelButton: TextView? = null
 
     @Volatile private var session: Session? = null
     private var installAsked = false
@@ -258,9 +259,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         voice = Voice(this)
         voice.onText = { onHeard(it) }
         voice.onStop = { onVoiceStop() }
+        voice.onPartial = { heardLabel?.text = "Чую: $it" }
         voice.onState = { s ->
             say(s)
-            heardLabel?.text = s
+            heardLabel?.text = if (s == "Слухаю") "Слухаю. Скажи: «${voice.name}, привіт»" else s
+            if (voice.hasModel) modelButton?.text = "⬇️ Завантажити модель заново"
             showToggles()
         }
         buildScreen()
@@ -1408,29 +1411,36 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         slider(box, "Швидкість мови", 50, 200, voice.rate) { voice.rate = it }
         slider(box, "Висота голосу", 50, 200, voice.pitch) { voice.pitch = it }
         slider(box, "Гучність голосу", 10, 100, voice.volume) { voice.volume = it }
-        fun button(title: String, action: () -> Unit) = box.addView(MaterialButton(this).apply {
+        fun button(title: String, action: () -> Unit) = MaterialButton(this).apply {
             text = title
             isAllCaps = false
             setOnClickListener { action() }
-        })
+        }.also { box.addView(it) }
+
+        fun keepNames() {
+            val n = Commands.clean(name.text.toString())
+            if (n.isEmpty() || n.contains(' ')) toast("Ім'я має бути одним словом українською")
+            else voice.name = name.text.toString().trim().replaceFirstChar { it.uppercase() }
+            voice.alias = alias.text.toString().trim()
+            refreshWords()
+        }
         button("🔊 Перевірити голос") {
+            keepNames()
             if (!voice.answer) toast("Увімкни «Відповідати голосом»")
             voice.openMouth()
             voice.say("Привіт. Я ${name.text}. Чую тебе добре.")
             ticker.postDelayed({ if (!voice.hasUkrainian) askUkrainianVoice() }, 1500)
         }
         button("📋 Список команд") { showCommands() }
-        button(if (voice.hasModel) "⬇️ Завантажити модель заново" else "⬇️ Завантажити модель мови") {
+        modelButton = button(if (voice.hasModel) "⬇️ Завантажити модель заново" else "⬇️ Завантажити модель мови") {
             choose("Яку модель?", voice.kinds.map { it.title }) { voice.download(voice.kinds[it]) }
         }
         AlertDialog.Builder(this).setTitle("🎤 Голос").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Готово", null)
             .setOnDismissListener {
                 heardLabel = null
-                val n = Commands.clean(name.text.toString())
-                if (n.isEmpty() || n.contains(' ')) toast("Ім'я має бути одним словом українською") else voice.name = name.text.toString().trim()
-                voice.alias = alias.text.toString().trim()
-                refreshWords()
+                modelButton = null
+                keepNames()
             }.show()
     }
 
@@ -1466,7 +1476,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     }
 
     private fun answer(s: String) {
-        say("🔊 $s")
+        say("🔊 $s" + if (voice.answer && !voice.hasUkrainian) "\n(вголос не кажу: нема українського голосу, 🎤 → Перевірити голос)" else "")
         voice.say(s)
     }
 
@@ -1482,7 +1492,13 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 return
             }
         }
-        val h = Commands.parse(said, voice.names, voice.needName, tracker.points.map { it.name }) ?: return
+        val h = Commands.parse(said, voice.names, voice.needName, tracker.points.map { it.name })
+        if (h == null) {
+            // показуємо почуте, щоб було видно: мікрофон працює, не підійшли слова
+            val words = Commands.clean(said.replace("[unk]", ""))
+            if (words.isNotEmpty()) say("👂 Чую: «$words». " + if (voice.needName && voice.names.none { it in words.split(" ") }) "Почни з імені: ${voice.name}" else "Такої команди не знаю")
+            return
+        }
         if (voice.locked && h.ask != Ask.UNLOCK) return        // СТОП сюди не потрапляє, він окремо
         val q = question.takeIf { now < questionUntil }
         question = null
@@ -1518,6 +1534,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     /** Їхати за голосом: якщо не можна - пояснюємо чому. */
     private fun byVoice(reply: String, action: () -> Unit) {
+        // без робота команди теж можна перевіряти: кажемо, що зрозуміли
+        if (!Board.online) {
+            answer("Зрозумів: ${reply.replaceFirstChar { it.lowercase() }} Але плата не підключена, тому лишаюсь на місці.")
+            return
+        }
         val why = whyNotDrive()
         if (why != null) {
             answer(why.replace("👣 ", "").replace("▶️ ", "").replace(" 📷", " камеру"))

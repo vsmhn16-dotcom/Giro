@@ -1,8 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.GyroRemote" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+    <!-- Завжди темна, хоч яка тема в телефоні: інакше світлий текст лягає на білі вікна -->
+    <style name="Theme.GyroRemote" parent="Theme.MaterialComponents.NoActionBar">
         <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorBackground">@color/bg</item>
         <item name="colorPrimary">@color/accent</item>
+        <item name="colorPrimaryDark">@color/bg</item>
+        <item name="colorPrimaryVariant">@color/accent</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSurface">@color/window</item>
+        <item name="colorOnSurface">@color/text</item>
+        <item name="colorBackgroundFloating">@color/window</item>
+        <item name="textColorAlertDialogListItem">@color/text</item>
         <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/text2</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="alertDialogTheme">@style/Dialog.GyroRemote</item>
+    </style>
+
+    <style name="Dialog.GyroRemote" parent="ThemeOverlay.MaterialComponents.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/window</item>
+        <item name="colorPrimary">@color/link</item>
     </style>
 </resources>

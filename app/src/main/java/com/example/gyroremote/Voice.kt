@@ -51,6 +51,9 @@ class Voice(private val context: Context) {
     /** Почув «стоп», не чекаючи кінця фрази. */
     var onStop: () -> Unit = {}
 
+    /** Що чує просто зараз, ще до кінця фрази. */
+    var onPartial: (String) -> Unit = {}
+
     /** Стан для людини: завантаження, помилки. */
     var onState: (String) -> Unit = {}
 
@@ -234,6 +237,7 @@ class Voice(private val context: Context) {
                 var used: List<String>? = null
                 var wasFree = false
                 var stopped = false
+                var shown = ""
                 val buffer = ShortArray(block)
                 while (alive) {
                     val n = mic.read(buffer, 0, buffer.size)
@@ -255,9 +259,15 @@ class Voice(private val context: Context) {
                         val already = stopped
                         stopped = false
                         if (text.isNotBlank()) hear(text, already)
-                    } else if (!stopped && Commands.isStop(JSONObject(r.partialResult).optString("partial"))) {
-                        stopped = true                     // решту цієї фрази вже не виконуємо
-                        main.post { if (alive) onStop() }
+                    } else if (!stopped) {
+                        val part = JSONObject(r.partialResult).optString("partial")
+                        if (Commands.isStop(part)) {
+                            stopped = true                 // решту цієї фрази вже не виконуємо
+                            main.post { if (alive) onStop() }
+                        } else if (part != shown) {
+                            shown = part
+                            if (part.isNotBlank()) main.post { if (alive) onPartial(part) }
+                        }
                     }
                 }
             } catch (e: Throwable) {                       // бібліотека рідна: бувають і не Exception
@@ -295,7 +305,15 @@ class Voice(private val context: Context) {
 
         /** Фраза з невідомим моделі словом лише заважала б: прибираємо її. */
         private fun json(list: List<String>, words: Set<String>?): String {
-            val good = if (words == null) list else list.filter { p -> p.split(" ").all { it in words } }
+            if (words == null) return JSONArray(list + "[unk]").toString()
+            // апостроф у словнику моделі може бути іншим знаком
+            fun known(w: String) = listOf("'", "’", "ʼ", "`").map { w.replace("'", it) }.firstOrNull { it in words }
+            val good = list.mapNotNull { p ->
+                val all = p.split(" ").map { known(it) }
+                if (null in all) null else all.joinToString(" ")
+            }
+            val strange = names.filter { known(it) == null }
+            if (strange.size == names.size) tell("Модель не знає імені «${strange.joinToString()}» і ніколи його не почує. Дай роботу інше ім'я")
             return JSONArray(good + "[unk]").toString()
         }
     }
@@ -306,6 +324,7 @@ class Voice(private val context: Context) {
     private var ttsReady = false
     private var waiting: String? = null
     @Volatile private var speakingUntil = 0L
+    @Volatile private var spokenMs = 5000L
 
     /** false - на телефоні нема українського голосу. */
     var hasUkrainian = true
@@ -326,7 +345,7 @@ class Voice(private val context: Context) {
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {
-                speakingUntil = System.currentTimeMillis() + 15_000
+                speakingUntil = System.currentTimeMillis() + spokenMs
             }
 
             override fun onDone(id: String?) {
@@ -354,8 +373,9 @@ class Voice(private val context: Context) {
         if (clean.isBlank()) return
         t.setSpeechRate(rate / 100f)
         t.setPitch(pitch / 100f)
-        // якщо рушій не повідомить про кінець, через 15 с усе одно почнемо слухати
-        speakingUntil = System.currentTimeMillis() + 15_000
+        // якщо рушій не повідомить про кінець, усе одно почнемо слухати, щойно мав би договорити
+        spokenMs = 2000L + clean.length * 110L * 100 / rate
+        speakingUntil = System.currentTimeMillis() + spokenMs
         val b = Bundle()
         b.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume / 100f)
         if (t.speak(clean, TextToSpeech.QUEUE_FLUSH, b, "say") != TextToSpeech.SUCCESS) speakingUntil = 0

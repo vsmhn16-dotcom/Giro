@@ -3,6 +3,9 @@
     <color name="bg">#111111</color>
     <color name="panel">#222222</color>
     <color name="knob">#33AA77</color>
+    <color name="window">#262A30</color>
+    <color name="text2">#C4C9D0</color>
+    <color name="link">#8AB8FF</color>
     <color name="text">#EEEEEE</color>
     <color name="accent">#3A7BD5</color>
 </resources>

@@ -92,6 +92,9 @@ class RoomTracker {
     var findLines = true
     val hidden = mutableListOf<Edge>()
 
+    /** Фото кутів кімнати: за ними карта стає точно на місце. */
+    val corners = mutableListOf<CornerPhoto>()
+
     /** Висота підлоги на карті; null - ще не бачили. */
     var floorY: Double? = null
 
@@ -130,6 +133,9 @@ class RoomTracker {
         estimate(list)?.let { m.pos to it.pos }
     }
 
+    /** Висота камери над підлогою; NaN - підлоги ще не бачили. */
+    val high get() = worldFloor?.let { camera.y - it } ?: Double.NaN
+
     /** На скільки метрів і радіанів нове місце відрізняється від теперішнього. */
     fun gap(p: RoomMatch.Place): Pair<Double, Double> = position.floorDistance(p.of(camera)) to abs(wrapAngle(p.turn - yaw))
 
@@ -158,6 +164,7 @@ class RoomTracker {
             loop.clear()
             edges.clear()
             hidden.clear()
+            corners.clear()
             north = null
             floorY = null
         }
@@ -176,6 +183,7 @@ class RoomTracker {
     fun forgetSights() {
         sights.clear()
         jumps = 0
+        photoMs = -60_000L
         boundMs = 0L                            // перша ж мітка прив'яже карту, не чекаючи
     }
 
@@ -185,6 +193,7 @@ class RoomTracker {
         loop.clear()
         edges.clear()
         hidden.clear()
+        corners.clear()
         findLines = true
         startSession()
     }
@@ -379,6 +388,7 @@ class RoomTracker {
     var boundBy = ""
         private set
     private var firstMs = 0L
+    private var photoMs = -60_000L
 
     /** Чи час прив'язувати знову: відразу після запуску, а далі раз на 10 секунд. */
     private fun due(now: Long) = !located || now - firstMs < SETTLE_MS || now - boundMs >= BIND_MS
@@ -433,6 +443,19 @@ class RoomTracker {
         val before = position
         val target = camera.turned(newYaw) + newShift
         val jump = before.floorDistance(target)
+        // під час сканування дрібну різницю не чіпаємо: мітка міряє її грубше за сам ARCore, а сітка розмазалась би
+        if (steady && located && !settling && jump < 0.08) {
+            bound(now, fresh.minByOrNull { it.second.distance }!!.first.name)
+            return
+        }
+        if (located && !settling && jump < 0.5 && now - photoMs < 60_000) {
+            // фото кута точніше за мітку: виправляємо не карту, а саму мітку
+            for ((m, e) in fresh) if (e.distance < YAW_DISTANCE && m.pos.floorDistance(toMap(e.pos)) > 0.03 && (sights[m.id]?.size ?: 0) >= 10) {
+                m.pos = toMap(e.pos)
+                refined = true
+            }
+            return
+        }
         val k = when {
             !located -> 1.0
             jump > JUMP -> if (++jumps >= JUMP_TIMES) 1.0 else return
@@ -466,13 +489,14 @@ class RoomTracker {
      * Місце за формою кімнати: world -> карта це поворот turn і зсув x, z. Малу різницю поправляємо
      * плавно, велику - відразу. Мітки, які видно, звіряємо: неправильно записані виправляємо.
      */
-    fun byRoom(turn: Double, x: Double, z: Double, now: Long): List<MapMarker> {
+    fun byRoom(turn: Double, x: Double, z: Double, now: Long, by: String = "стіни"): List<MapMarker> {
+        val photo = by != "стіни"
         val before = position
         val target = camera.turned(turn) + Vec(x, 0.0, z)
         val off = before.floorDistance(target)
         val angle = wrapAngle(turn - yaw)
         val big = !located || off > 0.35 || abs(angle) > 0.14
-        if (!big && !due(now)) {                          // усе сходиться: чекаємо наступної прив'язки
+        if (!big && !photo && (!due(now) || now - photoMs < 60_000)) {                          // усе сходиться: чекаємо наступної прив'язки
             proven = true
             return emptyList()
         }
@@ -481,7 +505,8 @@ class RoomTracker {
         place(Vec(before.x + (target.x - before.x) * k, before.y, before.z + (target.z - before.z) * k))
         if (located) correction = off
         if (off > 0.35) path.clear()
-        bound(now, "стіни")
+        bound(now, by)
+        if (photo) photoMs = now
         proven = true
         jumps = 0
         val moved = ArrayList<MapMarker>()

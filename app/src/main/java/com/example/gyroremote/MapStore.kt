@@ -79,6 +79,17 @@ class MapStore(private val context: Context) {
         o.put("hidden", JSONArray(t.hidden.map {
             JSONObject().put("upright", it.upright).put("a", put(JSONObject(), it.a)).put("b", put(JSONObject(), it.b))
         }))
+        o.put("corners", JSONArray(t.corners.map { c ->
+            val g = c.glass
+            val s = c.seat
+            JSONObject().put("name", c.name).put("photo", c.photo).put("degrees", c.degrees)
+                .put("glass", JSONArray(listOf(g.w, g.h, g.fx, g.fy, g.cx, g.cy)))
+                .put("seat", JSONArray(listOf(s.eye, s.right, s.down, s.ahead).flatMap { listOf(it.x, it.y, it.z) }))
+                .put("marks", JSONArray(c.marks.toList())).put("corner", put(JSONObject(), c.corner))
+                .put("left", put(JSONObject(), c.left)).put("right", put(JSONObject(), c.right)).apply {
+                    c.deep?.let { d -> put("deep", JSONArray(listOf(d.w, d.h, d.fx, d.fy, d.cx, d.cy))).put("mm", pack(d.mm)) }
+                }
+        }))
         t.floorY?.let { o.put("floorY", it) }
         t.north?.let { o.put("north", it) }
         return o.toString(1)
@@ -91,6 +102,7 @@ class MapStore(private val context: Context) {
         t.loop.clear()
         t.edges.clear()
         t.hidden.clear()
+        t.corners.clear()
         t.findLines = true
         t.floorY = null
         t.north = null
@@ -119,6 +131,8 @@ class MapStore(private val context: Context) {
             for (i in 0 until gone.length()) gone.getJSONObject(i).let { e ->
                 t.hidden += Edge(vec(e.getJSONObject("a")), vec(e.getJSONObject("b")), e.getBoolean("upright"))
             }
+            val photos = o.optJSONArray("corners") ?: JSONArray()
+            for (i in 0 until photos.length()) t.corners += corner(photos.getJSONObject(i))
             if (o.has("floorY")) t.floorY = o.getDouble("floorY")
             if (o.has("north")) t.north = o.getDouble("north")
             return true
@@ -129,6 +143,31 @@ class MapStore(private val context: Context) {
             t.edges.clear()
             return false
         }
+    }
+
+    private fun corner(o: JSONObject): CornerPhoto {
+        fun list(a: JSONArray) = DoubleArray(a.length()) { a.getDouble(it) }
+        val g = list(o.getJSONArray("glass"))
+        val s = list(o.getJSONArray("seat"))
+        fun axis(i: Int) = Vec(s[i * 3], s[i * 3 + 1], s[i * 3 + 2])
+        val d = o.optJSONArray("deep")?.let { list(it) }
+        val deep = d?.let { Deep(it[0].toInt(), it[1].toInt(), unpack(o.getString("mm"), it[0].toInt() * it[1].toInt()), it[2], it[3], it[4], it[5]) }
+        return CornerPhoto(
+            o.getString("name"), o.getString("photo"), o.getInt("degrees"), Glass(g[0].toInt(), g[1].toInt(), g[2], g[3], g[4], g[5]),
+            Seat(axis(0), axis(1), axis(2), axis(3)), list(o.getJSONArray("marks")), vec(o.getJSONObject("corner")),
+            vec(o.getJSONObject("left")), vec(o.getJSONObject("right")), deep
+        )
+    }
+
+    private fun pack(mm: ShortArray): String {
+        val out = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(java.util.zip.GZIPOutputStream(out)).use { d -> mm.forEach { d.writeShort(it.toInt()) } }
+        return android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+    }
+
+    private fun unpack(s: String, n: Int): ShortArray {
+        val bytes = android.util.Base64.decode(s, android.util.Base64.NO_WRAP)
+        return java.io.DataInputStream(java.util.zip.GZIPInputStream(bytes.inputStream()).buffered()).use { d -> ShortArray(n) { d.readShort() } }
     }
 
     private fun vec(o: JSONObject) = Vec(o.getDouble("x"), o.getDouble("y"), o.getDouble("z"))

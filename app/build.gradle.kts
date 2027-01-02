@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.gyroremote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "3.7"
+        versionCode = 11
+        versionName = "3.8"
         // лише 64-бітні телефони: інакше APK був би втричі більший
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -60,6 +60,8 @@ dependencies {
     // розпізнавання мови без інтернету
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // голоси робота: рахує модель Piper, без інтернету
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.openpnp:opencv:4.9.0-0")

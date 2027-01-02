@@ -170,7 +170,7 @@ class Voice(private val context: Context) {
 
     private fun tell(s: String) = main.post { onState(s) }
 
-    private fun fetch(address: String, to: File) {
+    private fun fetch(address: String, to: File, what: String = "Завантажую модель") {
         val c = URL(address).openConnection() as HttpURLConnection
         c.connectTimeout = 15_000
         c.readTimeout = 30_000
@@ -190,7 +190,7 @@ class Voice(private val context: Context) {
                         val p = if (total > 0) done * 100 / total else done / 1_000_000
                         if (p != shown) {
                             shown = p
-                            tell(if (total > 0) "Завантажую модель: $p%" else "Завантажую модель: $p МБ")
+                            tell(if (total > 0) "$what: $p%" else "$what: $p МБ")
                         }
                     }
                 }
@@ -518,6 +518,56 @@ class Voice(private val context: Context) {
 
     // ==================== Говоримо ====================
 
+    private val voiceFile = File(context.filesDir, "voice-uk.onnx")
+    private var piper: RobotVoice? = null
+
+    /** Завантажені голоси робота є на телефоні. */
+    val hasVoices get() = voiceFile.length() > RobotVoice.LEAST
+
+    /** Яким голосом говорити; null - голос телефона. */
+    var who: RobotVoice.Who?
+        get() = prefs.getString("who", null)?.let { s -> RobotVoice.Who.values().firstOrNull { it.name == s } }.takeIf { hasVoices }
+        set(v) {
+            prefs.edit().putString("who", v?.name).apply()
+            tts?.stop()
+            piper?.stop()
+            speakingUntil = 0
+            openMouth()
+        }
+
+    /** Один файл на всі три голоси. done(null) - готово, інакше - що не так. */
+    fun downloadVoices(done: (String?) -> Unit) {
+        if (downloading) return
+        downloading = true
+        thread(name = "voices") {
+            val part = File(context.cacheDir, "voice.part")
+            var problem: String? = null
+            try {
+                fetch(RobotVoice.ADDRESS, part, "Завантажую голоси")
+                if (part.length() < RobotVoice.LEAST) throw IOException("файл неповний")
+                part.copyTo(voiceFile, true)
+            } catch (e: Exception) {
+                problem = "Голоси не завантажились: ${e.message ?: "нема інтернету"}"
+            }
+            part.delete()
+            main.post {
+                downloading = false
+                onState(problem ?: "Голоси готові")
+                done(problem)
+            }
+        }
+    }
+
+    fun deleteVoices() {
+        who = null
+        piper?.close()
+        piper = null
+        voiceFile.delete()
+    }
+
+    /** Чи є чим говорити українською. */
+    val canSpeak get() = who != null || hasUkrainian
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var waiting: String? = null
@@ -531,6 +581,10 @@ class Voice(private val context: Context) {
     private fun talking() = System.currentTimeMillis() < speakingUntil
 
     fun openMouth() {
+        if (who != null) {
+            if (piper == null) piper = RobotVoice(voiceFile).also { it.warm() }
+            return
+        }
         if (tts != null) return
         tts = TextToSpeech(context) { status ->
             main.post {
@@ -557,8 +611,24 @@ class Voice(private val context: Context) {
         })
     }
 
+    /** Те, що скаже, але без наказів зупинитись: робот почув би сам себе. */
+    private fun quiet(text: String) = text.split(" ").filterNot { Commands.isStop(it) }.joinToString(" ")
+
     fun say(text: String) {
         if (!answer) return
+        val w = who
+        if (w != null) {
+            val clean = quiet(text)
+            if (clean.isBlank()) return
+            openMouth()
+            // поки рахує перше речення, вже не слухаємо
+            speakingUntil = System.currentTimeMillis() + 4000
+            piper?.say(clean, w, rate, pitch, volume, { ms -> speakingUntil = maxOf(speakingUntil, System.currentTimeMillis()) + ms }) { problem ->
+                speakingUntil = System.currentTimeMillis() + TAIL_MS
+                if (problem != null) main.post { onState("Голос не заговорив: $problem") }
+            }
+            return
+        }
         val t = tts
         if (t == null || !ttsReady) {
             waiting = text
@@ -566,8 +636,7 @@ class Voice(private val context: Context) {
             return
         }
         if (!hasUkrainian) return
-        // слова «стоп» у відповіді бути не може: робот почув би сам себе
-        val clean = text.split(" ").filterNot { Commands.isStop(it) }.joinToString(" ")
+        val clean = quiet(text)
         if (clean.isBlank()) return
         t.setSpeechRate(rate / 100f)
         t.setPitch(pitch / 100f)
@@ -584,5 +653,7 @@ class Voice(private val context: Context) {
         tts?.shutdown()
         tts = null
         ttsReady = false
+        piper?.close()
+        piper = null
     }
 }

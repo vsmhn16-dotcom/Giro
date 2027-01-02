@@ -10,6 +10,7 @@ import android.media.Image
 import org.opencv.android.Utils
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfByte
 import org.opencv.core.MatOfDMatch
@@ -20,6 +21,7 @@ import org.opencv.features2d.BFMatcher
 import org.opencv.features2d.ORB
 import org.opencv.imgproc.Imgproc
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 
 /** Фото точок: з кадру камери робимо знімок і порівнюємо два знімки одного місця. */
 object Photos {
@@ -43,6 +45,19 @@ object Photos {
             out[i++] = u.buffer.get(r * u.rowStride + c * u.pixelStride)
         }
         return Raw(out, w, h, degrees)
+    }
+
+    /** Знімок як є, без повороту: за ним шукаємо місце камери. */
+    fun save(r: Raw, to: OutputStream) {
+        YuvImage(r.nv21, ImageFormat.NV21, r.width, r.height, null).compressToJpeg(Rect(0, 0, r.width, r.height), 95, to)
+    }
+
+    /** Яскравість знімка для OpenCV. */
+    fun grey(r: Raw) = Mat(r.height, r.width, CvType.CV_8UC1).also { it.put(0, 0, r.nv21.copyOf(r.width * r.height)) }
+
+    fun grey(b: Bitmap): Mat = Mat().also {
+        Utils.bitmapToMat(b, it)
+        Imgproc.cvtColor(it, it, Imgproc.COLOR_RGBA2GRAY)
     }
 
     fun bitmap(r: Raw): Bitmap {

@@ -251,6 +251,12 @@ class Scan(size: Double = 0.05) {
     var findLines = true
     var hidden = listOf<Edge>()
 
+    /** Які види показувати; null - усі. */
+    var only: Set<Kind>? = null
+
+    /** Бік меблів і кругле теж стіна: робот у них так само впирається. */
+    var oneWall = false
+
     /** Висота підлоги в останній сітці. */
     var floorY: Double? = null
         private set
@@ -1191,11 +1197,43 @@ class Scan(size: Double = 0.05) {
     /** Сітка для екрана: квадратики вирівняно вздовж ліній на share. */
     fun mesh(): Mesh {
         val raw = tiles()
-        val floor = floorY ?: drawn.firstOrNull { !it.upright }?.a?.y ?: return mesh(raw, drawn)
+        val floor = floorY ?: drawn.firstOrNull { !it.upright }?.a?.y ?: return mesh(chosen(raw), drawn, raw)
         val found = if (floorY == null || !findLines) emptyList() else Edges.fromTiles(raw, size, floor, turn).filter { f -> hidden.none { Edges.same(it, f) } }
         val edges = Edges.together(drawn, found)
         val level = Edges.floor(Edges.align(raw, edges, share, size, floor), edges, floorShare, size, floor, turn)
-        return mesh(level, edges, raw)
+        return mesh(chosen(level), edges, raw)
+    }
+
+    /** Лишає вибрані види. Сам скан не міняється: їх завжди можна повернути. */
+    private fun chosen(t: Tiles): Tiles {
+        if (only == null && !oneWall) return t
+        val out = Tiles()
+        for (i in 0 until t.n) {
+            var k = t.kindOf(i)
+            if (oneWall && (k == Kind.SIDE || k == Kind.ROUND)) k = Kind.WALL
+            if (only?.contains(k) == false) continue
+            out.add(
+                t.at[i * 3].toDouble(), t.at[i * 3 + 1].toDouble(), t.at[i * 3 + 2].toDouble(),
+                t.dir[i * 3].toDouble(), t.dir[i * 3 + 1].toDouble(), t.dir[i * 3 + 2].toDouble(), k, t.half[i].toDouble()
+            )
+        }
+        return out
+    }
+
+    /** Для периметра: сховані похиле й нерівне - це похибки, а сховані меблі однаково стоять на дорозі. */
+    fun obstacles(): Tiles {
+        val keep = only ?: return tiles()
+        val all = tiles()
+        val out = Tiles()
+        for (i in 0 until all.n) {
+            val k = all.kindOf(i)
+            if ((k == Kind.SLOPE || k == Kind.UNEVEN) && k !in keep) continue
+            out.add(
+                all.at[i * 3].toDouble(), all.at[i * 3 + 1].toDouble(), all.at[i * 3 + 2].toDouble(),
+                all.dir[i * 3].toDouble(), all.dir[i * 3 + 1].toDouble(), all.dir[i * 3 + 2].toDouble(), k, all.half[i].toDouble()
+            )
+        }
+        return out
     }
 
     /**

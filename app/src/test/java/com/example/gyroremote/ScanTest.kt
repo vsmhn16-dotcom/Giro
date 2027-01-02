@@ -273,4 +273,24 @@ class ScanTest {
         assertEquals(setOf(Scan.Kind.FLOOR, Scan.Kind.TABLE), kinds.keys)
         assertEquals(6.0 / 0.0025, kinds.getValue(Scan.Kind.FLOOR).toDouble(), 250.0)
     }
+
+    /** Людині потрібні лише підлога і стіна: решта зникає, але повертається. */
+    @Test
+    fun onlyChosenKinds() {
+        val s = Scan()
+        scan(s, 0, 200, false)
+        val all = s.mesh()
+        s.only = setOf(Scan.Kind.FLOOR, Scan.Kind.WALL)
+        s.oneWall = true
+        val few = s.mesh()
+        for (k in Scan.Kind.values()) if (k != Scan.Kind.FLOOR && k != Scan.Kind.WALL) assertEquals(k.title, 0.0, few.areas[k.ordinal], 1e-9)
+        assertEquals(all.areas[Scan.Kind.FLOOR.ordinal], few.areas[Scan.Kind.FLOOR.ordinal], 1e-6)
+        val sides = all.areas[Scan.Kind.WALL.ordinal] + all.areas[Scan.Kind.SIDE.ordinal] + all.areas[Scan.Kind.ROUND.ordinal]
+        assertEquals(sides, few.areas[Scan.Kind.WALL.ordinal], 1e-6)
+        // місце звіряємо за всім, що бачили
+        assertEquals(all.raw.n, few.raw.n)
+        s.only = null
+        s.oneWall = false
+        assertEquals(all.vertices, s.mesh().vertices)
+    }
 }

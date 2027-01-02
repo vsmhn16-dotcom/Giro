@@ -253,6 +253,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (granted) listenNow() else toast("Без дозволу на мікрофон робот не чутиме команд")
     }
     private val askStorage = registerForActivityResult(ActivityResultContracts.RequestPermission()) { showMaps() }
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) useFolder(uri) }
     private val pickMap = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) importMap(uri) }
 
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -1465,7 +1466,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun showPhoto(p: MapPoint) {
         val file = store.find(p.photo)
-        val saved = file?.let { BitmapFactory.decodeFile(it.path) }
+        val saved = try {
+            file?.read()?.use { BitmapFactory.decodeStream(it) }
+        } catch (_: IOException) {
+            null
+        }
         if (saved == null) {
             toast("Фото цієї точки ще нема. Стань на неї і вибери «Зняти фото»")
             return
@@ -1583,10 +1588,63 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 mapOpened("Карта порожня")
             }
         }
+        items += "📁 Папка для всіх файлів: ${store.folderTitle}" + (if (store.folderLost) " ⚠️ недоступна" else "") to { askFolder() }
         items += "📂 Відкрити файл з іншого місця" to { pickMap.launch(arrayOf("*/*")) }
         for (n in names) items += "🗺️ $n" + (if (n == store.name) "  ← відкрита" else "") to { showMap(n) }
         val now = if (store.name.isEmpty()) "ще не у файлі" else "«${store.name}»" + if (store.changed) ", є незбережені зміни" else ""
         choose("Карта: $now", items.map { it.first }) { items[it].second() }
+    }
+
+    private fun askFolder() {
+        val b = AlertDialog.Builder(this).setTitle("📁 Папка для всіх файлів")
+            .setMessage(
+                "Зараз: ${store.folderTitle}" + (if (store.folderLost) "\n⚠️ Папка недоступна. Поки що файли пишуться в Документи/GiroNavi." else "") +
+                    "\n\nСюди йдуть карти, сітка, фото точок і журнали поїздок.\n\nУ вікні, що відкриється, зайди в потрібну папку або створи нову і натисни «Використати цю папку». Саму пам'ять телефона чи всю папку «Завантаження» Android вибрати не дає, лише папку всередині."
+            )
+            .setPositiveButton("Вибрати папку") { _, _ ->
+                try {
+                    pickFolder.launch(null)
+                } catch (_: Exception) {
+                    toast("На телефоні вимкнено програму «Файли», тому вибрати папку не можна")
+                }
+            }
+            .setNegativeButton("Закрити", null)
+        if (store.custom) b.setNeutralButton("Звичайна") { _, _ -> changeFolder(null) }
+        b.show()
+    }
+
+    private fun useFolder(uri: Uri) {
+        try {
+            // доступ лишається й після перезапуску телефона
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            toast("Android не дав постійного доступу до цієї папки. Вибери іншу")
+            return
+        }
+        changeFolder(uri)
+    }
+
+    private fun changeFolder(uri: Uri?) {
+        val before = store.folder
+        store.setFolder(uri)
+        if (store.folderLost) {
+            toast("Папка не відкривається. Вибери іншу")
+            return
+        }
+        toast("Файли тепер тут: ${store.folderTitle}")
+        worker.execute {
+            val old = store.elsewhere(before)
+            if (old.isNotEmpty()) runOnUiThread {
+                if (!isFinishing) AlertDialog.Builder(this).setTitle("Скопіювати наявні файли?")
+                    .setMessage("У попередній папці є файли: ${old.size}. Скопіювати їх у «${store.folderTitle}»? Старі лишаться на місці.")
+                    .setPositiveButton("Скопіювати") { _, _ ->
+                        worker.execute {
+                            val n = store.bring(old)
+                            runOnUiThread { toast("Скопійовано файлів: $n з ${old.size}") }
+                        }
+                    }.setNegativeButton("Ні", null).show()
+            }
+        }
     }
 
     private fun showMap(n: String) {
@@ -1594,7 +1652,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         items += "📂 Відкрити" to {
             askChanges("Відкрити «$n»?") {
                 val text = try {
-                    store.fileOf(n)?.readText()
+                    store.fileOf(n)?.read()?.use { it.readBytes().toString(Charsets.UTF_8) }
                 } catch (_: IOException) {
                     null
                 }
@@ -1633,7 +1691,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun writeMap(n: String) {
         try {
             val f = store.write(n, tracker)
-            toast("Записано: ${store.place(f)}/${f.name}")
+            toast("Записано: ${f.folder.title}/${f.name}" + if (store.folderLost) ". Вибрана папка недоступна!" else "")
         } catch (e: IOException) {
             toast(e.message ?: "Не вдалось записати")
         }
@@ -1671,16 +1729,16 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
     }
 
-    private fun share(f: File) {
+    private fun share(f: Saved) {
         try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+            val uri = FileProvider.getUriForFile(this, "$packageName.files", store.toShare(f))
             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                 type = "*/*"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }, f.name))
         } catch (_: Exception) {
-            toast("Не вдалось поділитися. Файл лежить тут: ${store.place(f)}")
+            toast("Не вдалось поділитися. Файл лежить тут: ${f.folder.title}")
         }
     }
 
@@ -2799,6 +2857,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             toast("Торкнись ▶️, і робот вивчить рух заново")
         }
         items += "📐 Розмір мітки: ${store.markerMm} мм" to { askMarkerSize() }
+        items += "📁 Папка для всіх файлів: ${store.folderTitle}" to { askFolder() }
         items += "🔑 Дозволи" to { startActivity(Intent(this, PermissionsActivity::class.java)) }
         choose("Меню", items.map { it.first }) { items[it].second() }
     }

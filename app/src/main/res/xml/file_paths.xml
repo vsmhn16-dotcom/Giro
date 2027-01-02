@@ -2,4 +2,5 @@
 <paths>
     <external-path name="gironavi" path="Documents/GiroNavi/" />
     <external-files-path name="own" path="GiroNavi/" />
+    <cache-path name="share" path="share/" />
 </paths>

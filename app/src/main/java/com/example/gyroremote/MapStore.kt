@@ -1,6 +1,7 @@
 package com.example.gyroremote
 
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,7 +10,7 @@ import java.io.IOException
 import java.io.OutputStream
 
 /**
- * Карта кімнати: робоча копія всередині застосунку і файли в папці GiroNavi.
+ * Карта кімнати: робоча копія всередині застосунку і файли в папці GiroNavi або тій, яку вибрала людина.
  * Робоча копія зберігається сама після кожної зміни, файл - лише коли людина натисне «Оновити».
  */
 class MapStore(private val context: Context) {
@@ -122,26 +123,44 @@ class MapStore(private val context: Context) {
     private fun vec(o: JSONObject) = Vec(o.getDouble("x"), o.getDouble("y"), o.getDouble("z"))
     private fun put(o: JSONObject, v: Vec) = o.put("x", v.x).put("y", v.y).put("z", v.z)
 
-    // ==================== Папка GiroNavi ====================
+    // ==================== Папка для файлів ====================
 
+    /** Звичайні місця: Документи/GiroNavi, а якщо телефон туди не пускає - папка застосунку. */
     @Suppress("DEPRECATION")
-    private val shared = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "GiroNavi")
+    private val usual: List<Folder> = listOf(
+        DiskFolder(File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "GiroNavi"), "Документи/GiroNavi"),
+        DiskFolder(File(context.getExternalFilesDir(null) ?: context.filesDir, "GiroNavi"), "Android/data/${context.packageName}/files/GiroNavi")
+    )
 
-    /** Запасна папка, якщо телефон не пускає в Документи. */
-    private val own get() = File(context.getExternalFilesDir(null) ?: context.filesDir, "GiroNavi")
+    /** Папка, яку вибрала людина; null - звичайна. */
+    private var chosen: Folder? = settings.getString("folder", null)?.let { TreeFolder(context, Uri.parse(it)) }
 
-    fun place(f: File) = if (f.path.startsWith(shared.path)) "Документи/GiroNavi" else "Android/data/${context.packageName}/files/GiroNavi"
+    val custom get() = chosen != null
+
+    /** Куди зараз пишемо, словами. */
+    val folderTitle get() = (chosen ?: usual[0]).title
+
+    /** Вибрана папка зникла або Android забрав доступ. */
+    val folderLost get() = chosen?.alive() == false
+
+    /** null - повернутись до звичайної папки. */
+    fun setFolder(tree: Uri?) {
+        chosen = tree?.let { TreeFolder(context, it) }
+        settings.edit().apply { if (tree == null) remove("folder") else putString("folder", tree.toString()) }.apply()
+    }
+
+    private fun places(): List<Folder> = listOfNotNull(chosen) + usual
+
+    /** Де шукаємо карти: лише у вибраній папці, а як вона недоступна - у звичайних. */
+    private fun active(): List<Folder> = chosen?.takeIf { it.alive() }?.let { listOf(it) } ?: usual
 
     fun writeFile(name: String, text: String) = writeFile(name) { it.write(text.toByteArray()) }
 
-    /** Пише файл у GiroNavi, а якщо туди не можна - у запасну папку. */
-    fun writeFile(name: String, fill: (OutputStream) -> Unit): File {
-        for (dir in listOf(shared, own)) {
+    /** Пише файл у вибрану папку, а якщо туди не можна - у звичайну. */
+    fun writeFile(name: String, fill: (OutputStream) -> Unit): Saved {
+        for (p in places()) {
             try {
-                if (!dir.isDirectory && !dir.mkdirs()) continue
-                val f = File(dir, name)
-                f.outputStream().use(fill)
-                return f
+                return p.write(name, fill)
             } catch (_: IOException) {
                 // пробуємо наступну папку
             }
@@ -149,29 +168,56 @@ class MapStore(private val context: Context) {
         throw IOException("Не вдалось записати файл: телефон не дає доступу до пам'яті")
     }
 
-    /** Файл із GiroNavi за повним іменем. */
-    fun find(name: String): File? =
-        if (name.isEmpty()) null else listOf(shared, own).map { File(it, name) }.firstOrNull { it.isFile }
+    /** Файл за повним іменем, у якій би з наших папок він не лежав. */
+    fun find(name: String): Saved? = if (name.isEmpty()) null else places().firstNotNullOfOrNull { it.find(name) }
 
-    /** Робоча копія 3D-сітки; у GiroNavi вона лежить поруч із картою, з тим самим іменем. */
+    /** Робоча копія 3D-сітки; у папці вона лежить поруч із картою, з тим самим іменем. */
     val grid = File(context.filesDir, "room.grid")
 
-    private fun files(): List<File> = listOf(shared, own)
-        .flatMap { it.listFiles { f -> f.name.endsWith(".json") }?.toList() ?: emptyList() }
-        .distinctBy { it.name }.sortedByDescending { it.lastModified() }
+    private fun files(): List<Saved> = active().flatMap { it.list() }.filter { it.name.endsWith(".json") }
+        .distinctBy { it.name }.sortedByDescending { it.time }
 
     /** Найновіший журнал поїздки; старіші за двадцятий прибираємо. */
-    fun lastTrip(): File? {
-        val all = listOf(shared, own)
-            .flatMap { it.listFiles { f -> f.name.startsWith("poizdka_") }?.toList() ?: emptyList() }
-            .sortedByDescending { it.name }
+    fun lastTrip(): Saved? {
+        val all = active().flatMap { it.list() }.filter { it.name.startsWith("poizdka_") }.sortedByDescending { it.name }
         all.drop(20).forEach { it.delete() }
         return all.firstOrNull()
     }
 
     fun names() = files().map { it.name.removeSuffix(".json") }
 
-    fun fileOf(name: String): File? = files().firstOrNull { it.name == "$name.json" }
+    fun fileOf(name: String): Saved? = files().firstOrNull { it.name == "$name.json" }
+
+    /** Наші файли в усіх папках, крім теперішньої: те, що варто скопіювати після вибору нової. */
+    fun elsewhere(before: Folder?): List<Saved> {
+        val here = active().first()
+        val have = here.list().mapTo(HashSet()) { it.name }      // що там уже є, не чіпаємо
+        return (listOfNotNull(before) + usual).filter { it !== here }.flatMap { it.list() }
+            .filter { f -> OURS.any { f.name.endsWith(it) } }.sortedByDescending { it.time }.distinctBy { it.name }
+            .filter { it.name !in have }
+    }
+
+    val folder: Folder? get() = chosen
+
+    /** Копіює у теперішню папку; старі файли лишаються на місці. Повертає, скільки вдалось. */
+    fun bring(files: List<Saved>): Int {
+        val to = active().first()
+        return files.count { f ->
+            try {
+                f.read().use { input -> to.write(f.name) { input.copyTo(it) } }
+                true
+            } catch (_: IOException) {
+                false
+            }
+        }
+    }
+
+    /** Копія для «Поділитися»: іншій програмі даємо лише цей один файл. */
+    fun toShare(f: Saved): File {
+        val dir = File(context.cacheDir, "share").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        return File(dir, f.name).also { copy -> f.read().use { input -> copy.outputStream().use { input.copyTo(it) } } }
+    }
 
     /** Сітку або фото змінено: у файлі цього ще нема. */
     fun touch() {
@@ -179,10 +225,10 @@ class MapStore(private val context: Context) {
     }
 
     /** Записує теперішню карту у файл і далі працює з ним. */
-    fun write(name: String, t: RoomTracker): File {
+    fun write(name: String, t: RoomTracker): Saved {
         keep(t)
         val f = writeFile("$name.json", text(t))
-        if (grid.isFile) writeFile("$name.grid") { o -> grid.inputStream().use { it.copyTo(o) } } else find("$name.grid")?.delete()
+        if (grid.isFile) writeFile("$name.grid") { o -> grid.inputStream().use { it.copyTo(o) } } else f.folder.find("$name.grid")?.delete()
         this.name = name
         changed = false
         return f
@@ -200,7 +246,7 @@ class MapStore(private val context: Context) {
         keep(t)
         val saved = find("$name.grid")
         try {
-            if (saved == null) grid.delete() else saved.copyTo(grid, overwrite = true)
+            if (saved == null) grid.delete() else saved.read().use { input -> grid.outputStream().use { input.copyTo(it) } }
         } catch (_: IOException) {
             grid.delete()                                   // карта важливіша за сітку
         }
@@ -218,8 +264,9 @@ class MapStore(private val context: Context) {
     }
 
     fun delete(name: String): Boolean {
-        val ok = fileOf(name)?.delete() ?: false
-        if (ok) find("$name.grid")?.delete()
+        val f = fileOf(name)
+        val ok = f?.delete() ?: false
+        if (ok) f?.folder?.find("$name.grid")?.delete()
         if (ok && this.name == name) {
             this.name = ""
             changed = true
@@ -230,13 +277,15 @@ class MapStore(private val context: Context) {
     fun rename(from: String, to: String): Boolean {
         val f = fileOf(from) ?: return false
         if (fileOf(to) != null) return false
-        val ok = f.renameTo(File(f.parentFile, "$to.json"))
-        if (ok) find("$from.grid")?.let { it.renameTo(File(it.parentFile, "$to.grid")) }
+        val ok = f.rename("$to.json")
+        if (ok) f.folder.find("$from.grid")?.rename("$to.grid")
         if (ok && name == from) name = to
         return ok
     }
 
     companion object {
+        private val OURS = listOf(".json", ".grid", ".csv", ".jpg")
+
         /** Лише те, що дозволено в іменах файлів. */
         fun safe(name: String) = name.replace(Regex("[^\\p{L}\\p{N} _-]"), "").trim().take(40)
     }

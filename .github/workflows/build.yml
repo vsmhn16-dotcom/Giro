@@ -52,6 +52,13 @@ jobs:
           set -o pipefail
           ./gradlew assembleDebug --no-daemon 2>&1 | tee build.log || { echo "::error::$(grep -vE '^> Task|^w: |^$' build.log | head -70 | cut -c1-220 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
 
+      - name: Check signing key
+        run: |
+          want=$(keytool -list -v -keystore ~/.android/debug.keystore -storepass android | grep "SHA256:" | head -1 | sed 's/.*SHA256: //; s/://g' | tr 'A-F' 'a-f')
+          got=$($ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep "SHA-256" | head -1 | sed 's/.*: //')
+          echo "::notice::apk key $got"
+          [ "$want" = "$got" ] || { echo "::error::APK is signed with another key: $got instead of $want"; exit 1; }
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:

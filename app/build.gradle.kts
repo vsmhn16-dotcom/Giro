@@ -17,6 +17,18 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    // Плагін Android на сервері GitHub шукає ключ не в ~/.android, а деінде, і щоразу створював
+    // новий: тоді APK не стає поверх старого. Тому шлях вказуємо прямо.
+    val stableKey = File(System.getProperty("user.home"), ".android/debug.keystore")
+    if (stableKey.exists()) {
+        signingConfigs.getByName("debug") {
+            storeFile = stableKey
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false

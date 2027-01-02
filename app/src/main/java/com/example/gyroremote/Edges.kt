@@ -163,14 +163,14 @@ object Edges {
     }
 
     /** Намальовані лінії головні: свої лінії сітки поруч із ними не потрібні. */
-    fun together(drawn: List<Edge>, found: List<Edge>): List<Edge> = drawn + found.filter { f ->
-        drawn.none { d ->
-            if (d.upright != f.upright) false
-            else if (d.upright) flat(d.a - f.a).length < 0.3
-            else abs(d.along.dot(f.along)) > 0.94 && abs(side(d, (f.a + f.b) * 0.5)) < 0.3 &&
-                ((f.a + f.b) * 0.5 - d.a).dot(d.along) in -0.3..flat(d.b - d.a).length + 0.3
-        }
-    }
+    fun together(drawn: List<Edge>, found: List<Edge>): List<Edge> = drawn + found.filter { f -> drawn.none { same(it, f) } }
+
+    /** Чи це та сама лінія кімнати: поруч і в тому самому напрямку. */
+    fun same(d: Edge, f: Edge): Boolean =
+        if (d.upright != f.upright) false
+        else if (d.upright) flat(d.a - f.a).length < 0.3
+        else abs(d.along.dot(f.along)) > 0.94 && abs(side(d, (f.a + f.b) * 0.5)) < 0.3 &&
+            ((f.a + f.b) * 0.5 - d.a).dot(d.along) in -0.3..flat(d.b - d.a).length + 0.3
 
     // ==================== Рівняємо квадратики ====================
 
@@ -193,20 +193,22 @@ object Edges {
         for (i in 0 until t.n) {
             val k = t.kindOf(i)
             val d = dir(i)
-            if (abs(d.y) > 0.85 || k == Scan.Kind.ROUND || k == Scan.Kind.UNEVEN || k == Scan.Kind.SLOPE) continue
+            if (abs(d.y) > 0.85 || k == Scan.Kind.ROUND) continue
+            // біля лінії стіни й червоне, і синє - та сама стіна, лише погано виміряна
+            val rough = k == Scan.Kind.UNEVEN || k == Scan.Kind.SLOPE
             val p = place(i)
-            var bestOff = 0.25
+            var bestOff = if (rough) 0.22 else 0.30
             lines.forEachIndexed { q, e ->
                 val u = e.along
                 val n = Vec(u.z, 0.0, -u.x)
                 val s = (p - e.a).dot(u)
                 val off = abs((p - e.a).dot(n))
-                if (abs(d.dot(n)) >= 0.82 && s > -0.15 && s < flat(e.b - e.a).length + 0.15 && off < bestOff) {
+                if (abs(d.dot(n)) >= (if (rough) 0.35 else 0.75) && s > -0.15 && s < flat(e.b - e.a).length + 0.15 && off < bestOff) {
                     bestOff = off
                     near0[i] = q
                 }
             }
-            if (near0[i] >= 0) {
+            if (near0[i] >= 0 && !rough) {
                 val e = lines[near0[i]]
                 val a = (p - e.a).dot(e.along) / size * 2 * Math.PI
                 waves[near0[i] * 2 + face(e, d)].let {
@@ -232,7 +234,8 @@ object Edges {
                 out.add(p.x, y, p.z, d.x, d.y, d.z, k, half)
                 continue
             }
-            if (k == Scan.Kind.ROUND || k == Scan.Kind.UNEVEN || k == Scan.Kind.SLOPE) {
+            val rough = k == Scan.Kind.UNEVEN || k == Scan.Kind.SLOPE
+            if (k == Scan.Kind.ROUND || rough && near0[i] < 0) {
                 out.add(p.x, p.y, p.z, d.x, d.y, d.z, k, half)
                 continue
             }
@@ -250,7 +253,7 @@ object Edges {
                 val m = d + (n - d) * share
                 val dir = m * (1 / m.length)
                 val at = p + (q - p) * share
-                out.add(at.x, at.y, at.z, dir.x, dir.y, dir.z, k, half)
+                out.add(at.x, at.y, at.z, dir.x, dir.y, dir.z, if (rough && share > 0.5) Scan.Kind.WALL else k, half)
                 continue
             }
             // вертикальний кут лежить на обох своїх стінках: підсуваємо стінку, щоб пройшла через нього
@@ -268,6 +271,94 @@ object Edges {
                 }
             }
             out.add(p.x + level.x * shift * share, p.y, p.z + level.z * shift * share, d.x, d.y, d.z, k, half)
+        }
+        return out
+    }
+
+    /**
+     * Рівняє підлогу: прибирає з неї низькі нерівності, закриває дірки й обрізає по лініях. share 0..1:
+     * що більше, то вищі нерівності (до 15 см) і ширші дірки (до 50 см). Те, що торкається чогось
+     * вищого - ніжка, тумба, диван, - лишається: робот має його об'їжджати.
+     */
+    fun floor(t: Scan.Tiles, edges: List<Edge>, share: Double, size: Double, floorY: Double, turn: Double): Scan.Tiles {
+        if (share <= 0.0) return t
+        fun x(k: Long) = (k shr 32).toInt()
+        fun z(k: Long) = k.toInt()
+        fun key(x: Int, z: Int) = (x.toLong() shl 32) or (z.toLong() and 0xFFFFFFFFL)
+        fun cell(i: Int): Long {
+            val p = t.place(i).turned(turn)
+            return key(floor(p.x / size).toInt(), floor(p.z / size).toInt())
+        }
+
+        val limit = 0.03 + 0.12 * share
+        val ground = HashSet<Long>()
+        val top = HashMap<Long, Double>()
+        for (i in 0 until t.n) {
+            val k = t.kindOf(i)
+            if (k == Scan.Kind.FLOOR) ground += cell(i)
+            else if (k != Scan.Kind.UNKNOWN) top.merge(cell(i), t.at[i * 3 + 1] - floorY) { a, b -> max(a, b) }
+        }
+        if (ground.isEmpty()) return t
+        // нерівність - низьке, біля якого нічого вищого і є підлога
+        fun bump(c: Long): Boolean {
+            val h = top[c] ?: return false
+            if (h > limit) return false
+            var floorNear = false
+            for (dx in -2..2) for (dz in -2..2) {
+                val q = key(x(c) + dx, z(c) + dz)
+                if (abs(dx) < 2 && abs(dz) < 2 && (top[q] ?: 0.0) > limit) return false
+                if (q in ground) floorNear = true
+            }
+            return floorNear
+        }
+        val bumps = top.keys.filterTo(HashSet()) { bump(it) }
+
+        val lines = edges.filter { !it.upright && flat(it.b - it.a).length > 0.1 }
+        fun behind(p: Vec) = lines.any { e ->
+            val s = (p - e.a).dot(e.along)
+            val off = (p - e.a).dot(e.inward)
+            s > 0 && s < flat(e.b - e.a).length && off < -size * 0.3 && off > -0.5 * share
+        }
+
+        val all = HashSet(ground)
+        all += bumps
+        // дірка - клітинка, яку підлога оточує щонайменше з трьох боків не далі wide
+        val wide = max(1, (0.5 * share / size).toInt())
+        val x0 = all.minOf { x(it) }
+        val x1 = all.maxOf { x(it) }
+        val z0 = all.minOf { z(it) }
+        val z1 = all.maxOf { z(it) }
+        val fill = HashSet<Long>()
+        if ((x1 - x0).toLong() * (z1 - z0) < 4_000_000) for (a in x0..x1) for (b in z0..z1) {
+            val q = key(a, b)
+            if (q in all || q in top) continue
+            var sides = 0
+            for ((dx, dz) in listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)) {
+                for (o in 1..wide) {
+                    val c = key(a + dx * o, b + dz * o)
+                    if (c in top && c !in bumps) break        // за меблями - не рахується
+                    if (c in all) {
+                        sides++
+                        break
+                    }
+                }
+            }
+            if (sides >= 3) fill += q
+        }
+        val out = Scan.Tiles()
+        val level = HashSet(all)
+        level += fill
+        for (i in 0 until t.n) {
+            val k = t.kindOf(i)
+            val c = cell(i)
+            if (k == Scan.Kind.FLOOR || c in bumps && k != Scan.Kind.UNKNOWN) continue
+            val p = t.place(i)
+            if (k == Scan.Kind.UNKNOWN && abs(p.y - floorY) < 0.12 && (c in level || behind(p))) continue
+            out.add(p.x, p.y, p.z, t.dir[i * 3].toDouble(), t.dir[i * 3 + 1].toDouble(), t.dir[i * 3 + 2].toDouble(), k, t.half[i].toDouble())
+        }
+        for (c in level) {
+            val p = Vec((x(c) + 0.5) * size, floorY, (z(c) + 0.5) * size).turned(-turn)
+            if (!behind(p)) out.add(p.x, p.y, p.z, 0.0, 1.0, 0.0, Scan.Kind.FLOOR, size * 0.47)
         }
         return out
     }

@@ -80,6 +80,7 @@ class CommandsTest {
     @Test
     fun tableIsHonest() {
         for (r in Commands.TABLE) {
+            if (r.group == "Розмова") continue                     // це перевіряє TalkTest
             for (s in r.say.split("/").map { it.trim() }) {
                 val full = if (r.say.startsWith("Робот") && !s.startsWith("Робот")) "робот $s" else s
                 assertTrue("у списку є, а не розуміє: $full", p(full) != null)

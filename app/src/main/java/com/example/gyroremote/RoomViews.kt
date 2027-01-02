@@ -93,6 +93,24 @@ class RoomOverlay(context: Context) : View(context) {
     var drawUpright = false
     var onLine: (Edge?) -> Unit = {}
 
+    /** Торкнулись лінії, не малюючи: її можна стерти. */
+    var onTouched: (Edge) -> Unit = {}
+
+    private fun lineAt(x: Float, y: Float): Edge? {
+        val t = tracker ?: return null
+        var best = 24 * d
+        var found: Edge? = null
+        for (e in edges) for (k in 0..24) {
+            val (u, v) = project(t.toWorld(fit.of(e.a + (e.b - e.a) * (k / 24.0)))) ?: continue
+            val far = hypot(u - x, v - y)
+            if (far < best) {
+                best = far
+                found = e
+            }
+        }
+        return found
+    }
+
     /** Номер мітки-щупа: вона переставна й на карту не пишеться. */
     var probe = -1
 
@@ -272,9 +290,10 @@ class RoomOverlay(context: Context) : View(context) {
                 }
                 MotionEvent.ACTION_MOVE -> if (finger.size == 2) finger[1] = event.x to event.y
                 MotionEvent.ACTION_UP -> if (finger.size == 2) {
-                    val e = lineOf(finger[0], finger[1])
+                    val (a, b) = finger[0] to finger[1]
                     finger.clear()
-                    onLine(e)
+                    val near = if (hypot(a.first - b.first, a.second - b.second) < 10 * d) lineAt(b.first, b.second) else null
+                    if (near != null) onTouched(near) else onLine(lineOf(a, b))
                 }
                 MotionEvent.ACTION_CANCEL -> finger.clear()
             }
@@ -553,6 +572,7 @@ class RoomMapView(context: Context) : View(context) {
     var lines = false
     var upright = false
     var onLine: (Edge?) -> Unit = {}
+    var onTouched: (Edge) -> Unit = {}
     private var from: Vec? = null
     private var to: Vec? = null
 
@@ -688,7 +708,9 @@ class RoomMapView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> if (!fingers) {
                 val a = from
                 from = null
-                if (a != null) onLine(
+                val near = if (a == null || moved) null else edges.minByOrNull { gap(it, at) }?.takeIf { gap(it, at) * scale < 22 * d }
+                if (near != null) onTouched(near)
+                else if (a != null) onLine(
                     if (upright) Edge(at, at + Vec(0.0, 1.2, 0.0), true)
                     else if (a.floorDistance(at) < 0.15) null else Edge(a, at, false, toward(a, at, t.position))
                 ) else if (held >= 0) {
@@ -707,6 +729,14 @@ class RoomMapView(context: Context) : View(context) {
         }
         invalidate()
         return true
+    }
+
+    /** Відстань від точки до лінії на плані. */
+    private fun gap(e: Edge, p: Vec): Double {
+        val x = e.b.x - e.a.x
+        val z = e.b.z - e.a.z
+        val k = (((p.x - e.a.x) * x + (p.z - e.a.z) * z) / max(1e-9, x * x + z * z)).coerceIn(0.0, 1.0)
+        return Math.hypot(e.a.x + x * k - p.x, e.a.z + z * k - p.z)
     }
 
     /** Масштаб, у який влізає все відоме. */

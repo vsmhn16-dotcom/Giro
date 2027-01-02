@@ -75,6 +75,10 @@ class MapStore(private val context: Context) {
         o.put("edges", JSONArray(t.edges.map {
             JSONObject().put("upright", it.upright).put("a", put(JSONObject(), it.a)).put("b", put(JSONObject(), it.b)).put("in", put(JSONObject(), it.inward))
         }))
+        o.put("findLines", t.findLines)
+        o.put("hidden", JSONArray(t.hidden.map {
+            JSONObject().put("upright", it.upright).put("a", put(JSONObject(), it.a)).put("b", put(JSONObject(), it.b))
+        }))
         t.floorY?.let { o.put("floorY", it) }
         t.north?.let { o.put("north", it) }
         return o.toString(1)
@@ -86,6 +90,8 @@ class MapStore(private val context: Context) {
         t.points.clear()
         t.loop.clear()
         t.edges.clear()
+        t.hidden.clear()
+        t.findLines = true
         t.floorY = null
         t.north = null
         try {
@@ -107,6 +113,11 @@ class MapStore(private val context: Context) {
             val lines = o.optJSONArray("edges") ?: JSONArray()
             for (i in 0 until lines.length()) lines.getJSONObject(i).let { e ->
                 t.edges += Edge(vec(e.getJSONObject("a")), vec(e.getJSONObject("b")), e.getBoolean("upright"), vec(e.getJSONObject("in")))
+            }
+            t.findLines = o.optBoolean("findLines", true)
+            val gone = o.optJSONArray("hidden") ?: JSONArray()
+            for (i in 0 until gone.length()) gone.getJSONObject(i).let { e ->
+                t.hidden += Edge(vec(e.getJSONObject("a")), vec(e.getJSONObject("b")), e.getBoolean("upright"))
             }
             if (o.has("floorY")) t.floorY = o.getDouble("floorY")
             if (o.has("north")) t.north = o.getDouble("north")

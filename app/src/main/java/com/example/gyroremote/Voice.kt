@@ -100,6 +100,15 @@ class Voice(private val context: Context) {
     var alias: String
         get() = prefs.getString("alias", "") ?: ""
         set(v) = prefs.edit().putString("alias", v).apply()
+    /** Свої запитання й відповіді. */
+    var own: List<Pair<String, String>>
+        get() = try {
+            val all = JSONArray(prefs.getString("own", "[]"))
+            (0 until all.length()).map { all.getJSONArray(it).let { p -> p.getString(0) to p.getString(1) } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        set(v) = prefs.edit().putString("own", JSONArray(v.map { JSONArray(listOf(it.first, it.second)) }).toString()).apply()
     var needName: Boolean
         get() = prefs.getBoolean("needName", true)
         set(v) = prefs.edit().putBoolean("needName", v).apply()

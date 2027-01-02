@@ -91,6 +91,66 @@ class EdgesTest {
         assertEquals(3, all.size)
     }
 
+    /** Кожне натискання прибирає частину дрібного сміття, великі речі цілі. */
+    @Test
+    fun dustGoesAwayBitByBit() {
+        val s = Scan()
+        made.scan(s, 0, 300, false)
+        fun count() = s.tiles().let { t -> (0 until t.n).filter { t.kindOf(it) != Scan.Kind.UNKNOWN }.groupingBy { t.kindOf(it) }.eachCount() }
+        while (s.dust(0.5, 10).first > 0) Unit                       // власне сміття скану
+        val clean = count()
+        // насипаємо двадцять шматочків по 2-5 квадратиків посеред кімнати
+        val rnd = Random(7)
+        for (k in 0 until 20) {
+            val at = Vec(1.6 + 0.35 * (k % 5), 0.9 + 0.25 * (k / 5), 1.1)
+            s.sprinkle(made.map(at), made.map(Vec(0.0, 0.0, 1.0)), 3 + rnd.nextInt(3))
+        }
+        val steps = ArrayList<Int>()
+        var left = s.dust(0.25, 10)
+        steps += left.first
+        while (left.second > 0) {
+            left = s.dust(0.25, 10)
+            steps += left.first
+        }
+        println("сміття по 25%: $steps")
+        assertTrue("$steps", steps[0] in 4..8 && steps.size in 5..20 && steps.zipWithNext().all { (a, b) -> b <= a })
+        for ((k, n) in clean) assertTrue("$k було $n стало ${count()[k]}", (count()[k] ?: 0) > n * 0.97)
+    }
+
+    /** Підлога: низькі нерівності й дірки зникають, стіл, тумба й ваза лишаються. */
+    @Test
+    fun floorBecomesEven() {
+        val s = Scan()
+        made.scan(s, 0, 300, false)
+        for (k in 0 until 6) s.sprinkle(made.map(Vec(1.2 + 0.35 * k, 0.11, 0.9)), made.map(Vec(0.0, 0.0, 1.0)), 3)
+        val raw = s.tiles()
+        val floor = s.floorY!!
+        fun low(t: Scan.Tiles) = (0 until t.n).count { val p = made.room(t.place(it)); t.kindOf(it) != Scan.Kind.FLOOR && t.kindOf(it) != Scan.Kind.UNKNOWN && p.y in 0.05..0.14 && p.x in 1.0..3.5 && p.z in 0.75..1.05 }
+        fun things(t: Scan.Tiles) = (0 until t.n).count { t.kindOf(it) in setOf(Scan.Kind.TABLE, Scan.Kind.ROUND, Scan.Kind.SIDE, Scan.Kind.LOW) && made.room(t.place(it)).y > 0.2 }
+        val mesh = s.mesh()
+        val t = Edges.floor(raw, mesh.edges, 1.0, s.size, floor, 0.0)
+        val area = (0 until t.n).count { t.kindOf(it) == Scan.Kind.FLOOR } * s.size * s.size
+        println("підлога: нерівностей ${low(raw)} -> ${low(t)}, площа %.1f м²".format(area))
+        assertTrue(low(raw) > 3)
+        assertEquals(0, low(t))
+        assertEquals(things(raw), things(t))
+        assertTrue("$area", area in 9.5..12.3)
+        assertTrue("за стіною", (0 until t.n).none { t.kindOf(it) == Scan.Kind.FLOOR && made.room(t.place(it)).let { p -> p.x > 4.15 && p.x < 4.4 && p.z in 0.3..2.5 } })
+    }
+
+    /** Стерті лінії більше не з'являються, хоч сітка їх і бачить. */
+    @Test
+    fun erasedLinesStayErased() {
+        val s = Scan()
+        made.scan(s, 0, 200, false)
+        val all = s.mesh().edges
+        assertTrue(all.size > 4)
+        s.hidden = listOf(all[0])
+        assertTrue(s.mesh().edges.none { Edges.same(it, all[0]) })
+        s.findLines = false
+        assertEquals(0, s.mesh().edges.size)
+    }
+
     // ==================== Відео ====================
 
     /** Яскравість у точці вигаданої кімнати: стіна світла, плінтус, підлога з візерунком, килим, тумба. */

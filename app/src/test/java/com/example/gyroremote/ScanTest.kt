@@ -17,7 +17,7 @@ import kotlin.math.sqrt
 class ScanTest {
     private val w = 160
     private val h = 90
-    private val f = 118.0
+    val f = 118.0
     private val waves = 0.012
     private val tilt = 0.5                                    // кімната повернута відносно карти
     private val frame = MapFrame(0.0, Vec(0.0, 0.0, 0.0))
@@ -71,19 +71,29 @@ class ScanTest {
         return best
     }
 
-    fun scan(s: Scan, from: Int, to: Int, person: Boolean) {
+    /** place - де в координатах ARCore стоїть кімната: після перезапуску щоразу інакше. */
+    fun scan(s: Scan, from: Int, to: Int, person: Boolean, turn: Double = 0.0, shift: Vec = Vec(0.0, 0.0, 0.0)) =
+        shots(from, to, person, turn, shift) { depth, sure, pose -> s.addDepth(w, h, depth, sure, f, f, 80.0, 45.0, pose, frame) }
+
+    /** Те саме, але кожен знімок глибини віддаємо take. */
+    fun shots(
+        from: Int, to: Int, person: Boolean, turn: Double = 0.0, shift: Vec = Vec(0.0, 0.0, 0.0), spin: Double = 0.37,
+        take: (ShortArray, ByteArray, CameraPose) -> Unit
+    ) {
+        fun map(p: Vec) = p.turned(tilt + turn)
+        fun room(p: Vec) = p.turned(-tilt - turn)
         val rnd = Random(6L + from)
         for (k in from until to) {
             val t = k * 0.049
             val eye = Vec(2.0 + 0.9 * cos(t), 1.2, 1.4 + 0.6 * sin(t))
-            val yaw = k * 0.37
+            val yaw = k * spin
             val down = 0.25 + 0.3 * sin(k * 0.9)
             // осі камери ARCore у кімнаті: X праворуч, Y угору, Z назад
             val fwd = Vec(sin(yaw) * cos(down), -sin(down), cos(yaw) * cos(down))
             val right = Vec(-cos(yaw), 0.0, sin(yaw))
             val up = Vec(right.y * fwd.z - right.z * fwd.y, right.z * fwd.x - right.x * fwd.z, right.x * fwd.y - right.y * fwd.x)
             val m = listOf(right, up, fwd * -1.0).map { map(it) }
-            val e = map(eye)
+            val e = map(eye) + shift
             val pose = CameraPose(
                 floatArrayOf(
                     m[0].x.toFloat(), m[0].y.toFloat(), m[0].z.toFloat(), 0f, m[1].x.toFloat(), m[1].y.toFloat(), m[1].z.toFloat(), 0f,
@@ -103,7 +113,7 @@ class ScanTest {
                 if (rnd.nextInt(60) == 0) depth[i] = (300 + rnd.nextInt(2500)).toShort()            // хибні точки
                 if (rnd.nextInt(10) == 0) sure[i] = 20
             }
-            s.addDepth(w, h, depth, sure, f, f, 80.0, 45.0, pose, frame)
+            take(depth, sure, pose)
         }
     }
 

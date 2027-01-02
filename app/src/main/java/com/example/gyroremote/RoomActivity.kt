@@ -89,7 +89,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private companion object {
         const val DETECT_EVERY_MS = 150L
+        const val STRANGE = "Не впізнаю кімнату, тому сам туди не поїду. Поводь мною по стінах."
+        val DAYS = listOf("неділя", "понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота")
+        val MONTHS = listOf("січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня")
         const val DEPTH_EVERY_MS = 200L
+        const val SENSE_EVERY_MS = 500L                 // місце вже звірено: рідше, щоб телефон не грівся
         const val FLOOR_EVERY_MS = 500L
         const val SHOW_MARKER_MS = 700L
         const val ON = 0xFF2E7D32.toInt()
@@ -177,6 +181,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private var scanText: CharSequence = ""
     private val coach = ScanCoach()
     private val probeFinder = ProbeFinder()
+
+    // місце за формою кімнати: звіряє потік worker, решта бере готове
+    private val sense = RoomSense()
+    @Volatile private var anchors = listOf<Pair<Vec, Vec>>()
+    @Volatile private var anchorsMs = 0L
+    @Volatile private var locatedNow = false
+    @Volatile private var provenNow = false
+    @Volatile private var misfit = false                     // видиме не схоже на карту
+    private var likeness = 0.0                               // наскільки схоже, 0..1
+    private var lastSenseMs = 0L
+    private var lostSince = false
+
+    // чищення сітки; знімки - щоб можна було повернути
+    private val cleaning = AtomicBoolean(false)
+    private val before = ArrayDeque<ByteArray>()             // лише потік worker
     private var probeCount = 0
 
     // лінії кімнати й підгонка сітки під відео
@@ -213,6 +232,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     // голос
     private lateinit var voice: Voice
+    private var tripTitle = ""
+    private var talkUntil = 0L                            // доки відповідає на запитання без імені
+    private var lastAnswer = ""
+    private val dice = java.util.Random()
     private var naming = false                            // чекаємо назву точки
     private var namingUntil = 0L
     private var question: (() -> Unit)? = null            // що зробити після «так»
@@ -275,7 +298,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         store.load(tracker)
         store.loadPilot(pilot)
         markerSide = store.markerMm / 1000.0
-        tracker.startSession()
+        startMap()
         pace.driveFps = parkPrefs.getInt("driveFps", 30)
         pace.parkPerMinute = parkPrefs.getInt("parkFrames", 120)
         clockwise = parkPrefs.getBoolean("clockwise", true)
@@ -299,13 +322,21 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         loadPark()
         gridAlpha = parkPrefs.getInt("gridAlpha", 60) / 100f
         gridOnVideo = parkPrefs.getBoolean("grid", false)
-        gridLoose = tracker.markers.isEmpty()
         overlay.probe = parkPrefs.getInt("probe", 0)
         adapt = parkPrefs.getBoolean("adapt", true)
         loadGrid()
         refreshRoute()
         showToggles()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
+    }
+
+    /** Карту щойно відкрито: де ми на ній, ще невідомо. Без міток місце знайде сама сітка кімнати. */
+    private fun startMap() {
+        val byRoom = store.grid.isFile && store.grid.length() > 0 && parkPrefs.getBoolean("depth", true)
+        tracker.startSession(byRoom)
+        gridLoose = tracker.markers.isEmpty() && !byRoom
+        misfit = false
+        anchors = emptyList()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -327,10 +358,12 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         overlay.onFloor = { onFloorTouched(it) }
         overlay.onPark = { savePark() }
         overlay.onLine = { onLineDrawn(it) }
+        overlay.onTouched = { eraseLine(it) }
         overlay.onOrbit = { turn, lift, zoom -> moveOrbit(turn, lift, zoom) }
         map = RoomMapView(this)
         map.onEdited = { loopChanged() }
         map.onLine = { onLineDrawn(it) }
+        map.onTouched = { eraseLine(it) }
         map.onPick = { pick(it) }
         overlay.onPick = { pick(it) }
         overlay.onLoopMoved = { loopChanged() }
@@ -570,9 +603,17 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         start("1 метр прямо", true) { pilot.driveTo(goal, it) }
     }
 
-    private fun driveTo(p: MapPoint) {
+    private fun driveTo(p: MapPoint) = surely {
         target = p
         start("до точки ${p.name}", true) { pilot.driveTo(p.pos, it) }
+    }
+
+    /** Видиме не схоже на карту: везти робота за такою картою можна лише свідомо. */
+    private fun surely(go: () -> Unit) {
+        if (!misfit) go()
+        else AlertDialog.Builder(this).setTitle("⚠️ Місце може бути хибне")
+            .setMessage("Те, що я бачу, не схоже на карту. Робот може поїхати не туди. Краще спершу поводь камерою по стінах.")
+            .setPositiveButton("Не їхати", null).setNegativeButton("Їхати все одно") { _, _ -> go() }.show()
     }
 
     private fun driveLoop(clockwise: Boolean, laps: Int): Boolean {
@@ -588,7 +629,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         overlay.route = loop
         map.route = loop
         target = null
-        start("периметр", true) { pilot.follow(loop, laps, it) }
+        surely { start("периметр", true) { pilot.follow(loop, laps, it) } }
         return true
     }
 
@@ -603,12 +644,14 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         Board.notice = ""
         val now = SystemClock.elapsedRealtime()
         trip.start(now, title)
+        tripTitle = title
         driver.start { task(now) }
     }
 
     private fun finishTrip(message: String) {
         store.savePilot(pilot)
         if (trip.empty) return
+        countTrip(message)
         val text = trip.finish(message)
         val name = trip.fileName()
         worker.execute {
@@ -1055,15 +1098,14 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun loadGrid() {
         val file = store.grid
-        val all = tracker.edges.toList()
-        val share = parkPrefs.getInt("align", 0) / 100.0
+        val shape = shapeOf()
         fresh = emptyMap()
         worker.execute {
             watch.reset()
             fitWanted = Fit()
+            before.clear()
             scan.clear()
-            scan.setLines(all)
-            scan.share = share
+            shape()
             scan.resize(parkPrefs.getInt("gridMm", 50) / 1000.0)
             try {
                 if (file.isFile) scan.read(file.inputStream())
@@ -1074,10 +1116,38 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
     }
 
+    /** Лінії й рівняння, які вибрала людина; викликати в потоці worker. */
+    private fun shapeOf(): () -> Unit {
+        val lines = tracker.edges.toList()
+        val gone = tracker.hidden.toList()
+        val find = tracker.findLines
+        val walls = parkPrefs.getInt("align", 0) / 100.0
+        val ground = parkPrefs.getInt("floor", 0) / 100.0
+        return {
+            scan.setLines(lines)
+            scan.hidden = gone
+            scan.findLines = find
+            scan.share = walls
+            scan.floorShare = ground
+        }
+    }
+
     /** Лише з потоку worker. */
     private fun publishMesh() {
         val m = if (scan.empty) null else scan.mesh()
         mesh = m
+        if (!scanning) {
+            sense.setMap(m?.raw, m?.floorY)
+            val able = sense.ready
+            runOnUiThread {
+                misfit = false
+                // надто мало стін, щоб упізнати кімнату, а міток нема: починаємо, як без карти
+                if (!able && !tracker.located && tracker.markers.isEmpty()) {
+                    tracker.startSession()
+                    gridLoose = true
+                }
+            }
+        }
         val b = m?.plan?.let { Bitmap.createBitmap(it.colors, it.w, it.h, Bitmap.Config.ARGB_8888) }
         runOnUiThread {
             scanText = if (m == null) "" else legend(m.areas)
@@ -1092,6 +1162,12 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun refreshEdges() {
         val m = mesh
         val floor = m?.floorY ?: tracker.floorY
+        if (m?.floorY != null && !scanning && abs((tracker.floorY ?: 1e9) - m.floorY) > 0.002) {
+            // висоту карти тримає підлога сітки: тоді сітка лягає точно на справжню підлогу
+            tracker.floorY = m.floorY
+            for (i in tracker.loop.indices) tracker.loop[i] = tracker.loop[i].let { Vec(it.x, m.floorY, it.z) }
+            pick(null)
+        }
         if (floor != null) for (e in tracker.edges) {
             val up = floor - e.a.y
             if (e.upright) {
@@ -1112,12 +1188,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     /** Лінії змінились: перерахувати сітку з ними. */
     private fun applyLines() {
         store.save(tracker)
-        val all = tracker.edges.toList()
-        val share = parkPrefs.getInt("align", 0) / 100.0
+        val shape = shapeOf()
         refreshEdges()
         worker.execute {
-            scan.setLines(all)
-            scan.share = share
+            shape()
             publishMesh()
         }
     }
@@ -1150,19 +1224,49 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             mapBig = !mapBig
             placeMap()
         })
-        add(editBar, icon("📐", "Згладити") { askAlign() })
+        add(editBar, icon("🧹", "Чистка") { openCleaning() })
         add(editBar, icon("↩️", "Прибрати") {
             if (tracker.edges.isNotEmpty()) tracker.edges.removeAt(tracker.edges.size - 1)
             applyLines()
         })
         add(editBar, icon("🗑️", "Стерти") {
-            AlertDialog.Builder(this).setTitle("Стерти всі намальовані лінії?").setPositiveButton("Стерти") { _, _ ->
-                tracker.edges.clear()
-                applyLines()
-            }.setNegativeButton("Ні", null).show()
+            eraseLines()
         })
         add(editBar, icon("✅", "Готово", ON) { closeEditor() })
         showBar(true)
+    }
+
+    private fun eraseLines() {
+        val found = linesNow.count { !it.drawn }
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        fun erase(drawn: Boolean, others: Boolean) {
+            if (drawn) {
+                tracker.edges.clear()
+                fresh = emptyMap()
+            }
+            if (others) tracker.findLines = false
+            applyLines()
+            toast("Стерто")
+        }
+        items += "🗑️ Усі лінії" to { erase(true, true) }
+        if (tracker.edges.isNotEmpty()) items += "Лише намальовані пальцем: ${tracker.edges.size}" to { erase(true, false) }
+        if (found > 0) items += "Лише знайдені сіткою: $found" to { erase(false, true) }
+        if (!tracker.findLines || tracker.hidden.isNotEmpty()) items += "↩️ Знайти лінії за сіткою знову" to {
+            tracker.findLines = true
+            tracker.hidden.clear()
+            applyLines()
+        }
+        choose("Що стерти? Одну лінію - просто торкнись її", items.map { it.first }) { items[it].second() }
+    }
+
+    /** Торкнулись лінії: стираємо лише її. */
+    private fun eraseLine(e: Edge) {
+        AlertDialog.Builder(this).setTitle(if (e.upright) "Стерти цей кут?" else String.format(Locale.US, "Стерти цю лінію, %.1f м?", e.length))
+            .setPositiveButton("Стерти") { _, _ ->
+                fresh = fresh - e
+                if (!tracker.edges.remove(e)) tracker.hidden += e.copy()
+                applyLines()
+            }.setNegativeButton("Ні", null).show()
     }
 
     private fun onLineDrawn(e: Edge?) {
@@ -1185,22 +1289,6 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         applyLines()
         say((if (e.upright) "Вертикальний кут" else String.format(Locale.US, "Край підлоги %.1f м", e.length)) + " записано")
-    }
-
-    private fun askAlign() {
-        val box = panel()
-        var share = parkPrefs.getInt("align", 0).let { if (it == 0) 100 else it }
-        slider(box, "Рівняти вздовж ліній", 0, 100, share) { share = it }
-        box.addView(small("Квадратики стін підсуваються до білих і рожевих ліній і стають паралельно до них. Зайва підлога за лінією зникає.\n\n0% - як наскановано, 100% - точно по лінії. Сама сітка не псується: відсоток можна змінити будь-коли."))
-        fun set(v: Int) {
-            parkPrefs.edit().putInt("align", v).apply()
-            applyLines()
-            toast(if (v == 0) "Сітка як наскановано" else "Згладжую на $v%")
-        }
-        AlertDialog.Builder(this).setTitle("📐 Згладити сітку").setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton("Згладити") { _, _ -> set(share) }
-            .setNeutralButton("Як було") { _, _ -> set(0) }
-            .setNegativeButton("Закрити", null).show()
     }
 
     /** Потік worker: шукає в кадрі лінії кімнати й підсуває до них сітку. */
@@ -1306,7 +1394,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 action()
             }
         })
-        if (gridLoose && mesh != null) box.addView(small("⚠️ Міток на карті нема, тому на відео сітка стати не може. Дивись її як 3D-кімнату."))
+        if (gridLoose && mesh != null) box.addView(small("⚠️ Не знаю, де ця сітка в кімнаті: міток нема, а стін замало, щоб упізнати. Дивись її як 3D-кімнату."))
         box.addView(small(if (mesh == null) "Сітки ще нема. Обійди кімнату з телефоном у руках, і вона намалюється." else SpannableStringBuilder("Є: ").append(scanText)))
         for (k in Scan.Kind.values()) box.addView(small("■ ${k.title}").apply {
             setTextColor(k.color)
@@ -1342,7 +1430,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             }
         }
         button("✏️ Лінії: край підлоги й кути") { editLines() }
-        button("📐 Згладити вздовж ліній: ${parkPrefs.getInt("align", 0)}%") { askAlign() }
+        if (mesh != null) button("🧹 Чистка: сміття, стіни, підлога") { openCleaning() }
         button("📌 Мітка-щуп: " + if (overlay.probe < 0) "нема" else "${overlay.probe}") { chooseProbe() }
         button("💡 Як краще сканувати") { showScanRules() }
         if (mesh != null) {
@@ -1353,6 +1441,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                     .setPositiveButton("Стерти") { _, _ ->
                         store.grid.delete()
                         store.touch()
+                        if (!tracker.located && tracker.markers.isEmpty()) startMap()
                         loadGrid()
                     }.setNegativeButton("Ні", null).show()
             }
@@ -1364,6 +1453,17 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun startScan() {
         if (lens != null) {
             toast("Сканує лише стандартна камера. Перемкни 📷")
+            return
+        }
+        if (!tracker.located && tracker.markers.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Не впізнаю кімнату")
+                .setMessage("Щоб досканувати стару сітку, поводь камерою по стінах, доки зверху не з'явиться «Знаю, де я».\n\nЯкщо кімната інша або сітка погана, почни заново: стара сітка, точки й лінії зітруться.")
+                .setPositiveButton("Ще пошукаю", null)
+                .setNegativeButton("Почати заново") { _, _ ->
+                    tracker.startSession()
+                    gridLoose = true
+                    startScan()
+                }.show()
             return
         }
         if (!ready()) return
@@ -1399,6 +1499,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 mesh = null
             }
             scanning = true
+            tracker.steady = true
+            misfit = false
             scanEye = null
             setPlanes(Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL)
             editBar.removeAllViews()
@@ -1410,7 +1512,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             showBar(true)
             showToggles()
         }
-        if (tracker.markers.isEmpty()) {
+        if (tracker.markers.isEmpty() && !hasDepth) {
             AlertDialog.Builder(this).setTitle("На карті ще нема міток")
                 .setMessage("Без мітки сітка працюватиме, доки відкритий цей екран. Наступного разу вона не стане на своє місце. Краще спершу покажи камері хоч одну мітку." + if (gridLoose && mesh != null) "\n\nСтара сітка заміниться новою." else "")
                 .setPositiveButton("Сканувати все одно") { _, _ -> go() }.setNegativeButton("Покажу мітку", null).show()
@@ -1420,7 +1522,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private fun showScanRules() {
         AlertDialog.Builder(this).setTitle("💡 Як краще сканувати").setMessage(
             "1. Увімкни все світло, розсунь темні кутки.\n" +
-                "2. Спершу покажи камері мітку, що висить назавжди.\n" +
+                "2. Спершу покажи камері мітку, що висить назавжди: підійди на 1-2 м і зроби крок убік. Найкраще 2-3 мітки в різних кутках.\n" +
                 "3. Іди боком уздовж стін, за 1-2,5 м від них. Не крутись на місці: відстань видно лише в русі.\n" +
                 "4. Веди повільно, як пензлем: знизу вгору, аж вище 1,5 м. Так стіна не сплутається з меблями.\n" +
                 "5. Кожен предмет обійди з двох-трьох боків.\n" +
@@ -1428,7 +1530,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 "7. Гола стіна, білі двері, глянець: приклади мітку-щуп, потримай секунду до сигналу. Дві мітки на одній стіні заповнюють усе між ними.\n" +
                 "8. Дзеркало й скло камера не бачить або бачить хибно. Їх краще завісити.\n" +
                 "9. Хай люди й тварини вийдуть. Хто пройшов - зникне, коли глянеш туди ще раз.\n" +
-                "10. Закінчи там, де почав, і ще раз покажи мітку."
+                "10. Закінчи там, де почав, і ще раз покажи мітку.\n" +
+                "11. Потім сміття прибере 🧹 Чистка. Кімнату я впізнаю за стінами й меблями, тож відскануй усі чотири стіни."
         ).setPositiveButton("Добре", null).show()
     }
 
@@ -1444,23 +1547,33 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun endScanMode() {
         scanning = false
+        tracker.steady = false
         setPlanes(Config.PlaneFindingMode.HORIZONTAL)
+        worker.execute { sense.reset() }
         closeEditor()
     }
 
     private fun finishScan() {
         endScanMode()
+        keepGrid()
+        worker.execute {
+            before.clear()
+            publishMesh()
+        }
+        toast("Сітку записано. Щоб вона була у файлі, онови карту: 🗺️")
+    }
+
+    /** Записує сітку; сам запис - у потоці worker. */
+    private fun keepGrid() {
         val file = store.grid
+        store.touch()
         worker.execute {
             try {
                 file.outputStream().use { scan.write(it) }
             } catch (_: IOException) {
                 runOnUiThread { toast("Сітку не вдалось зберегти") }
             }
-            publishMesh()
         }
-        store.touch()
-        toast("Сітку записано. Щоб вона була у файлі, онови карту: 🗺️")
     }
 
     private fun cancelScan() {
@@ -1479,9 +1592,118 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         add(editBar, icon("➖", "Далі") { moveOrbit(0.0, 0.0, 1.25) })
         add(editBar, icon("➕", "Ближче") { moveOrbit(0.0, 0.0, 0.8) })
         add(editBar, icon("⬇️", "Зверху") { orbit = orbit?.let { Orbit(it.turn, 1.5, it.far) } })
+        add(editBar, icon("🧹", "Чистка") { showCleaningBar() })
         add(editBar, icon("🎥", "Відео", ON) { closeEditor() })
         showBar(true)
         showToggles()
+    }
+
+    // ==================== Чищення сітки ====================
+
+    private fun openCleaning() {
+        if (mesh == null) {
+            toast("Сітки ще нема: 🕸️ → Сканувати кімнату")
+            return
+        }
+        openRoom3d()
+        showCleaningBar()
+    }
+
+    private fun showCleaningBar() {
+        val walls = parkPrefs.getInt("align", 0)
+        val floor = parkPrefs.getInt("floor", 0)
+        editBar.removeAllViews()
+        add(editBar, icon("🧽", "Дрібне ${parkPrefs.getInt("dustPart", 25)}%") { dust() })
+        add(editBar, icon("🧱", if (walls > 0) "Стіни $walls%" else "Стіни", if (walls > 0) ON else OFF) {
+            setShape("align", if (walls > 0) 0 else parkPrefs.getInt("alignSet", 100))
+        })
+        add(editBar, icon("🟩", if (floor > 0) "Підлога $floor%" else "Підлога", if (floor > 0) ON else OFF) {
+            setShape("floor", if (floor > 0) 0 else parkPrefs.getInt("floorSet", 70))
+        })
+        add(editBar, icon("⚙️", "Відсотки") { askCleaning() })
+        add(editBar, icon("↩️", "Назад") { undoDust() })
+        add(editBar, icon("✅", "Готово", ON) { closeEditor() })
+        showBar(true)
+    }
+
+    private fun setShape(key: String, percent: Int) {
+        parkPrefs.edit().putInt(key, percent).apply()
+        if (percent > 0 && linesNow.isEmpty()) toast("Ліній підлоги нема: проведи їх ✏️ або ✏️ → 🗑️ → «Знайти лінії за сіткою знову»")
+        else toast(
+            (if (key == "align") "Стіни: " else "Підлога: ") + if (percent == 0) "як наскановано"
+            else if (key == "align") "рівняю по лінії на $percent%" else "рівняю і прибираю нерівності на $percent%"
+        )
+        applyLines()
+        showCleaningBar()
+    }
+
+    /** Стирає частину дрібних шматків, які ні до чого не торкаються. Кожен дотик - ще частина. */
+    private fun dust() {
+        if (!cleaning.compareAndSet(false, true)) return
+        val part = parkPrefs.getInt("dustPart", 25) / 100.0
+        val most = parkPrefs.getInt("dustMost", 10)
+        worker.execute {
+            try {
+                val copy = java.io.ByteArrayOutputStream().also { scan.write(it) }.toByteArray()
+                val (gone, left) = scan.dust(part, most)
+                if (gone > 0) {
+                    before.addLast(copy)
+                    while (before.size > 8) before.removeFirst()
+                    publishMesh()
+                }
+                runOnUiThread {
+                    if (gone > 0) keepGrid()
+                    toast(if (gone == 0) "Дрібних шматків більше нема" else "Стерто шматків: $gone. Ще лишилось: $left")
+                }
+            } catch (_: Exception) {
+                runOnUiThread { toast("Не вийшло") }
+            } finally {
+                cleaning.set(false)
+            }
+        }
+    }
+
+    private fun undoDust() {
+        if (!cleaning.compareAndSet(false, true)) return
+        val shape = shapeOf()
+        worker.execute {
+            try {
+                val old = before.removeLastOrNull()
+                if (old != null) {
+                    scan.read(old.inputStream())
+                    shape()
+                    publishMesh()
+                }
+                runOnUiThread {
+                    if (old != null) keepGrid()
+                    toast(if (old == null) "Повертати нема чого" else "Повернув останнє стерте")
+                }
+            } finally {
+                cleaning.set(false)
+            }
+        }
+    }
+
+    private fun askCleaning() {
+        val box = panel()
+        var part = parkPrefs.getInt("dustPart", 25)
+        var most = parkPrefs.getInt("dustMost", 10)
+        var walls = parkPrefs.getInt("align", 0).let { if (it == 0) parkPrefs.getInt("alignSet", 100) else it }
+        var floor = parkPrefs.getInt("floor", 0).let { if (it == 0) parkPrefs.getInt("floorSet", 70) else it }
+        slider(box, "🧽 За один дотик стирати дрібних шматків", 1, 50, part) { part = it }
+        slider(box, "Дрібний шматок - це квадратиків не більше", 1, 10, most, "") { most = it }
+        slider(box, "🧱 Рівняти стіни по лінії підлоги", 1, 100, walls) { walls = it }
+        slider(box, "🟩 Рівняти підлогу й прибирати нерівності", 1, 100, floor) { floor = it }
+        box.addView(small("🧽 стирає назавжди, але ↩️ повертає. 🧱 і 🟩 саму сітку не псують: торкнись ще раз, і буде як наскановано.\n\nЩо більший відсоток підлоги, то вищі горбики зникають і більші дірки заповнюються. Меблі лишаються."))
+        AlertDialog.Builder(this).setTitle("⚙️ Чистка").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Готово") { _, _ ->
+                val e = parkPrefs.edit().putInt("dustPart", part).putInt("dustMost", most).putInt("alignSet", walls).putInt("floorSet", floor)
+                if (parkPrefs.getInt("align", 0) > 0) e.putInt("align", walls)
+                if (parkPrefs.getInt("floor", 0) > 0) e.putInt("floor", floor)
+                e.apply()
+                applyLines()
+                showCleaningBar()
+            }.setNegativeButton("Закрити", null).show()
     }
 
     private fun moveOrbit(turn: Double, lift: Double, zoom: Double) {
@@ -1756,19 +1978,22 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             toast("Файл не читається або це не карта")
             return
         }
-        mapOpened(if (tracker.markers.isEmpty()) "У цій карті нема міток, тому точки прив'язати нема до чого" else "Карта «$n». Покажи камері будь-яку мітку з неї")
+        mapOpened(when {
+            store.grid.isFile -> "Карта «$n». Поводь камерою по стінах, я впізнаю кімнату"
+            tracker.markers.isEmpty() -> "У цій карті нема ні міток, ні сітки, тому точки прив'язати нема до чого"
+            else -> "Карта «$n». Покажи камері будь-яку мітку з неї"
+        })
     }
 
     private fun mapOpened(message: String) {
         markerSide = store.markerMm / 1000.0
-        tracker.startSession()
+        startMap()
         seen.clear()
         target = null
         lastTask = null
         refreshRoute()
         refreshWords()
         loadGrid()
-        gridLoose = tracker.markers.isEmpty()
         showToggles()
         toast(message)
     }
@@ -1798,7 +2023,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     // ==================== Голос ====================
 
-    private fun refreshWords() = voice.setPhrases(Commands.grammar(voice.names, voice.needName, tracker.points.map { it.name }))
+    private fun refreshWords() {
+        // розмова - і з іменем, і без: після відповіді можна питати далі, не повторюючи імені
+        val talk = Talk.phrases(voice.own)
+        voice.setPhrases(Commands.grammar(voice.names, voice.needName, tracker.points.map { it.name }) + talk.map { "${voice.names[0]} $it" } + talk)
+    }
 
     private fun listenNow() {
         refreshWords()
@@ -1895,6 +2124,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             ticker.postDelayed({ if (!voice.hasUkrainian) askUkrainianVoice() }, 1500)
         }
         button("📋 Список команд") { showCommands() }
+        button("💬 Свої запитання й відповіді") { showOwn() }
         box.addView(check("Vosk: писати будь-які слова, не лише команди (для перевірки)", voice.anyWords) {
             voice.anyWords = it
             if (voice.engine == Voice.Engine.VOSK && voice.listening) {
@@ -1936,6 +2166,82 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         AlertDialog.Builder(this).setTitle("Голосові команди").setMessage(text).setPositiveButton("Добре", null).show()
     }
 
+    /** Чого робота навчила людина: запитання і що на нього казати. */
+    private fun showOwn() {
+        val all = voice.own
+        choose("💬 Свої запитання", listOf("➕ Додати") + all.map { (q, a) -> "$q → $a" }) { i ->
+            if (i == 0) editOwn(-1) else editOwn(i - 1)
+        }
+    }
+
+    private fun editOwn(i: Int) {
+        val all = voice.own
+        val box = panel()
+        val q = text(box, "Запитання або фраза", all.getOrNull(i)?.first ?: "")
+        val a = text(box, "Що відповісти", all.getOrNull(i)?.second ?: "")
+        box.addView(small("Слова «стоп» і «стій» у відповіді робот пропустить: інакше зупинив би сам себе. Їхати такими фразами він не може."))
+        val window = AlertDialog.Builder(this).setTitle(if (i < 0) "Нове запитання" else "Змінити").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Записати") { _, _ ->
+                val ask = q.text.toString().trim()
+                val say = a.text.toString().trim()
+                if (Commands.clean(ask).isBlank() || say.isEmpty()) toast("Напиши і запитання, і відповідь українською")
+                else if (Commands.parse("${voice.names[0]} $ask", voice.names, true, tracker.points.map { it.name }) != null) toast("Це вже команда для їзди чи налаштувань. Вибери інші слова")
+                else {
+                    voice.own = if (i < 0) all + (ask to say) else all.mapIndexed { k, o -> if (k == i) ask to say else o }
+                    refreshWords()
+                    toast("Записано. Спитай: «${voice.name}, $ask»")
+                }
+            }.setNegativeButton("Закрити", null)
+        if (i >= 0) window.setNeutralButton("Видалити") { _, _ ->
+            voice.own = all.filterIndexed { k, _ -> k != i }
+            refreshWords()
+        }
+        window.show()
+    }
+
+    /** Що робот знає про себе просто зараз: звідси беруться чесні відповіді. */
+    private fun talkState(): Talk.State {
+        val c = java.util.Calendar.getInstance()
+        val power = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val now = SystemClock.elapsedRealtime()
+        val sees = ArrayList<String>()
+        seen.values.filter { now - it.ms < 1500 }.minByOrNull { it.distance }?.let { m ->
+            sees += "У кадрі ${tracker.markers[m.id]?.name?.replaceFirstChar { it.lowercase() } ?: "мітка ${m.id}"}, до неї ${Commands.meters(m.distance)}."
+        }
+        if (parkOn && now - obstacleMs < 1500) obstacle?.let { sees += "Попереду щось стоїть, ${Commands.meters(it)}." }
+        return Talk.State(
+            name = voice.name, hour = c.get(java.util.Calendar.HOUR_OF_DAY), minute = c.get(java.util.Calendar.MINUTE),
+            day = DAYS[c.get(java.util.Calendar.DAY_OF_WEEK) - 1], date = "${c.get(java.util.Calendar.DAY_OF_MONTH)} ${MONTHS[c.get(java.util.Calendar.MONTH)]}",
+            battery = power.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), charging = power.isCharging,
+            driving = if (pilot.active) tripTitle else "", motors = Board.motors, online = Board.online, points = tracker.points.map { it.name },
+            trips = if (parkPrefs.getInt("tripDay", 0) == today()) parkPrefs.getInt("trips", 0) else 0,
+            lastTrip = if (parkPrefs.getInt("tripDay", 0) == today()) parkPrefs.getString("lastTrip", "") ?: "" else "",
+            lastAlarm = alarms.log.firstOrNull()?.code?.text ?: "",
+            floorM2 = mesh?.areas?.get(Scan.Kind.FLOOR.ordinal) ?: 0.0, speed = Commands.speed(pilot.maxSpeed), sees = sees.joinToString(" ")
+        )
+    }
+
+    private fun today() = java.util.Calendar.getInstance().let { it.get(java.util.Calendar.YEAR) * 1000 + it.get(java.util.Calendar.DAY_OF_YEAR) }
+
+    private fun countTrip(message: String) {
+        val n = if (parkPrefs.getInt("tripDay", 0) == today()) parkPrefs.getInt("trips", 0) else 0
+        parkPrefs.edit().putInt("tripDay", today()).putInt("trips", n + 1).putString("lastTrip", message.removePrefix("Стоп: ").removePrefix("Стоп. ").trimEnd('.').replaceFirstChar { it.lowercase() }).apply()
+    }
+
+    /** Розмова. true - відповів. Мотори звідси не рухаються. */
+    private fun chat(all: List<String>, now: Long): Boolean {
+        val called = all.any { s -> Commands.clean(s).split(" ").any { Commands.isName(it, voice.names) } }
+        if (!called && voice.needName && now > talkUntil) return false
+        val state = talkState()
+        val reply = all.firstNotNullOfOrNull { Talk.answer(it, voice.names, state, voice.own, dice, lastAnswer) }
+            ?: if (called && voice.engine != Voice.Engine.VOSK) Talk.UNKNOWN[dice.nextInt(Talk.UNKNOWN.size)] else return false
+        lastAnswer = reply
+        answer(reply)
+        // ще трохи слухає без імені: рахуємо від кінця відповіді
+        talkUntil = now + 9000 + reply.length * 75L
+        return true
+    }
+
     private fun onVoiceStop() {
         question = null
         endNaming()
@@ -1970,6 +2276,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         val h = Commands.parse(said, voice.names, voice.needName, tracker.points.map { it.name })
         if (h == null) {
+            if (!voice.locked && chat(all, now)) return
             // показуємо почуте, щоб було видно: мікрофон працює, не підійшли слова
             val words = Commands.clean(said.replace("[unk]", ""))
             if (words.isNotEmpty()) say("👂 Чую: «$words». " + if (voice.needName && words.split(" ").none { Commands.isName(it, voice.names) }) "Почни з імені: ${voice.name}" else "Такої команди не знаю")
@@ -2064,6 +2371,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             Ask.GO, Ask.GO_BASE -> {
                 val p = tracker.points.firstOrNull { it.name.equals(if (h.ask == Ask.GO_BASE) "База" else h.point, true) }
                 if (p == null) answer(if (h.ask == Ask.GO_BASE) "Точки база ще нема." else "Такої точки не знаю.")
+                else if (misfit) answer(STRANGE)
                 else byVoice("Їду до точки ${Commands.aloud(p.name)}. ${Commands.meters(here.floorDistance(p.pos)).replaceFirstChar { it.uppercase() }}.") { driveTo(p) }
             }
             Ask.SAVE_POINT -> if (!tracker.located || !running) answer("Спершу маю зрозуміти, де я.") else {
@@ -2097,6 +2405,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             Ask.LOOP -> {
                 val side = h.clockwise ?: clockwise
                 if (Loop.of(tracker.loop, side) == null) answer("Периметр ще не намальований.")
+                else if (misfit) answer(STRANGE)
                 else byVoice("Їду по периметру${if (h.clockwise == null) "" else if (side) " за годинником" else " проти годинника"}, ${lapsSpoken(h.number)}.") { driveLoop(side, h.number) }
             }
             Ask.LIST_MARKERS -> answer(if (tracker.markers.isEmpty()) "Міток ще нема." else "Є мітки: ${tracker.markers.values.joinToString(", ") { it.name }}.")
@@ -2121,7 +2430,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 val p = tracker.points.minByOrNull { it.pos.floorDistance(here) }
                 answer(
                     when {
-                        !tracker.located || lens != null -> "Ще не знаю. Покажи мені мітку."
+                        !tracker.located || lens != null -> if (sense.ready) "Ще не знаю. Покажи мені стіни кімнати." else "Ще не знаю. Покажи мені мітку."
+                        misfit -> STRANGE
                         p == null -> "Я на карті, але точок ще нема."
                         p.pos.floorDistance(here) < 0.4 -> "Я на точці ${Commands.aloud(p.name)}."
                         else -> "Я за ${Commands.meters(p.pos.floorDistance(here))} від точки ${Commands.aloud(p.name)}."
@@ -2150,8 +2460,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 answer("Команди розблоковано.")
             }
             Ask.MOTORS -> answer("Мотори голосом не вмикаю. Постав мене рівно і торкнись кнопки Нога.")
-            Ask.HELLO -> answer("Чую.")
-            Ask.HELP -> answer("Кажи: вперед, назад, їдь до точки, периметр, де ти.")
+            Ask.HELLO -> {
+                answer(listOf("Чую.", "Так, я тут.", "Слухаю.", "Привіт! Чим допомогти?").filter { it != lastAnswer }.let { it[dice.nextInt(it.size)] }.also { lastAnswer = it })
+                talkUntil = SystemClock.elapsedRealtime() + 10_000
+            }
+            Ask.HELP -> answer("Кажи: вперед, назад, їдь до точки, периметр, де ти. А ще можна просто поговорити: що нового, розкажи анекдот, котра година.")
         }
     }
 
@@ -2185,6 +2498,9 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         running = true
         displayChanged = true
         tracker.forgetSights()
+        tracker.doubt()                                      // поки екран був закритий, телефон могли перенести
+        anchors = emptyList()
+        worker.execute { sense.reset() }
         obstacles.reset()
         surface.onResume()
     }
@@ -2245,6 +2561,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 hasDepth = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
                 if (hasDepth) setDepthMode(Config.DepthMode.AUTOMATIC)
             })
+            parkPrefs.edit().putBoolean("depth", hasDepth).apply()
+            if (!hasDepth && !tracker.located && tracker.markers.isEmpty()) {
+                tracker.startSession()
+                gridLoose = true
+            }
             // чим чіткіший знімок, тим далі видно мітки; понад 1280 лише гріє телефон
             s.getSupportedCameraConfigs(CameraConfigFilter(s))
                 .filter { it.imageSize.width <= 1280 }
@@ -2358,9 +2679,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 lastDetectMs = now
                 if (!startDetection(frame, now)) detecting.set(false)
             }
-            if ((parkOn || scanning || adapting) && hasDepth && now - lastDepthMs >= DEPTH_EVERY_MS && measuring.compareAndSet(false, true)) {
+            val sensing = sense.ready && !scanning && now - lastSenseMs >= if (provenNow) SENSE_EVERY_MS else DEPTH_EVERY_MS
+            if ((parkOn || scanning || adapting || sensing) && hasDepth && now - lastDepthMs >= DEPTH_EVERY_MS && measuring.compareAndSet(false, true)) {
                 lastDepthMs = now
-                if (!startDepth(frame, forward, now)) measuring.set(false)
+                if (!startDepth(frame, forward, now, sensing)) measuring.set(false)
             }
         } catch (_: CameraNotAvailableException) {
             runOnUiThread { status.text = "Камера недоступна. Відкрий цей екран ще раз" }
@@ -2569,7 +2891,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     }
 
     /** Карта глибини ARCore: скільки метрів до кожної точки кадру. */
-    private fun startDepth(frame: Frame, forward: Vec, now: Long): Boolean {
+    private fun startDepth(frame: Frame, forward: Vec, now: Long, sensing: Boolean): Boolean {
         val floor = floorWorldY
         val recording = scanning
         val watching = adapting
@@ -2609,6 +2931,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val toMap = frameOfMap
         // той самий вид удруге нічого не додає, лише гріє телефон
         val here = pose.point(Vec(0.0, 0.0, 0.0))
+        if (sensing) lastSenseMs = now
         val fresh = recording && movedEnough(scanEye, here, scanTurn, forward.azimuth)
         if (fresh) {
             scanEye = here
@@ -2620,6 +2943,13 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 if (watching) depthShot = DepthShot(Lens3.of(pose, toMap, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, w, h), depth, sure)
                 if (fresh && scanning) {
                     scan.addDepth(w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, toMap)
+                }
+                if (sensing && !scanning && !floor.isNaN()) {
+                    val marks = if (now - anchorsMs < 3000) anchors else emptyList()
+                    sense.look(
+                        w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, forward.azimuth, floor,
+                        if (locatedNow) toMap else null, marks, now
+                    )?.let { s -> runOnUiThread { if (!isFinishing) onRoom(s) } }
                 }
                 if (!parkOn || floor.isNaN()) return@execute
                 val d = obstacles.look(w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, forward, floor)
@@ -2653,6 +2983,35 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     // ==================== Головний потік ====================
 
+    /** Кімнату звірено з картою: підправляємо місце. */
+    private fun onRoom(s: RoomSense.Say) {
+        if (scanning || !sense.ready) return
+        likeness = s.score
+        misfit = s.misfit
+        val p = s.place
+        if (p == null) {
+            if (s.misfit) tracker.doubt()
+            return
+        }
+        val first = !tracker.located
+        val (far, angle) = tracker.gap(p)
+        val big = !first && (far > 0.35 || angle > 0.2)
+        if (big && pilot.active) {
+            stopDriving("Зупинив: щойно уточнив, де я. Запусти їзду ще раз")
+            voice.say("Я уточнив, де я. Запусти їзду ще раз.")
+        }
+        val proven = tracker.proven
+        val moved = tracker.byRoom(p.turn, p.x, p.z, SystemClock.elapsedRealtime())
+        rememberFrame()
+        if (big || first) {
+            worker.execute { watch.reset() }
+            fitWanted = Fit()
+            say(if (first) "Впізнав кімнату. Знаю, де я" else String.format(Locale.US, "Виправив місце за стінами: %.1f м, %.0f°", far, Math.toDegrees(angle)))
+        }
+        if (moved.isNotEmpty() || !proven) store.save(tracker)
+        if (moved.isNotEmpty()) toast("Поправив на карті: " + moved.joinToString { it.name })
+    }
+
     private fun onSights(sights: List<MarkerSight>) {
         for (s in sights) {
             seen[s.id] = s
@@ -2670,6 +3029,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             store.save(tracker)
             say("Записав нову мітку ${added.id}" + if (added.floor) " (на підлозі)" else " (на стіні)")
         }
+        anchorsMs = SystemClock.elapsedRealtime()
+        if (sense.ready && !tracker.proven) anchors = tracker.anchors(anchorsMs)
     }
 
     private fun say(s: String) {
@@ -2689,6 +3050,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private fun onLost(why: TrackingFailureReason) {
         val now = SystemClock.elapsedRealtime()
+        if (!lostSince) {
+            lostSince = true
+            tracker.doubt()
+            worker.execute { sense.reset() }
+        }
         status.text = (if (now < noticeUntil) "$notice\n" else "") + lostText(why)
         guide.visibility = View.GONE
         if (orbit == null) overlay.show(tracker, target, emptyList(), null)
@@ -2697,6 +3063,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     /** Потоки GL і worker беруть положення карти звідси. */
     private fun rememberFrame() {
         gridFits = tracker.located && !gridLoose
+        locatedNow = tracker.located
+        provenNow = tracker.proven
         frameOfMap = tracker.frame
         val zero = tracker.toWorld(Vec(0.0, 0.0, 0.0))
         val m = FloatArray(16)
@@ -2717,6 +3085,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         tracker.onCamera(shot.world, shot.direction)
         val now = SystemClock.elapsedRealtime()
         trackedMs = now
+        lostSince = false
         rememberFrame()
         if (tracker.located) pilot.onPose(tracker.position, tracker.heading, now)
         val visible = seen.values.filter { now - it.ms < maxOf(SHOW_MARKER_MS, frameMs * 2 + 200) }
@@ -2732,8 +3101,12 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (Board.notice.isNotEmpty() && !Board.motors) lines += Board.notice
         lines += when {
             now < noticeUntil && notice.isNotEmpty() -> notice
-            !tracker.located && visible.isNotEmpty() -> "Бачу мітку. Підійди ближче, до 2 м"
+            !tracker.located && sense.ready && visible.isEmpty() -> "🔎 Впізнаю кімнату: повільно поводь камерою по стінах і меблях"
+            !tracker.located && visible.isNotEmpty() -> "Бачу мітку. Підійди до неї на 1-2 м і зроби крок убік, не зводячи камери"
             !tracker.located -> "Покажи камері будь-яку мітку з карти"
+            misfit -> "⚠️ Не схоже на карту, місце може бути хибне. Поводь камерою по стінах"
+            tracker.proven -> String.format(Locale.US, "Знаю, де я. Кімната збігається на %.0f%%", likeness * 100)
+            sense.ready && hasDepth -> "Місце приблизне, звіряю з кімнатою"
             visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема"
             else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: if (isProbe(it.id)) "щуп" else "нова ${it.id}" }
         }

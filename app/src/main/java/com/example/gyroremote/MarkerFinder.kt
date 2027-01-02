@@ -37,7 +37,11 @@ class CameraPose(private val m: FloatArray) {
  * pos - центр мітки, normal - куди вона дивиться, top - куди її верхній край; усе в координатах знімка.
  * sure - поворот виміряно однозначно: здалеку мітка, повернута трохи ліворуч і трохи праворуч, однакова.
  */
-class FoundMarker(val id: Int, val pos: Vec, val normal: Vec, val top: Vec, val error: Double, val sure: Boolean)
+class FoundMarker(
+    val id: Int, val pos: Vec, val normal: Vec, val top: Vec, val error: Double, val sure: Boolean,
+    /** Друге можливе положення: дзеркальне. null - обидва майже однакові. */
+    val twin: FoundMarker? = null
+)
 
 /** Шукає мітки ArUco 4x4_50 на сірому знімку. */
 class MarkerFinder {
@@ -99,7 +103,7 @@ class MarkerFinder {
         val other = options.getOrNull(1) ?: return best.second
         val same = best.second.normal.dot(other.second.normal) > 0.99      // менше 8 градусів - байдуже
         val sure = same || other.first > best.first * 1.5 + 0.05
-        return best.second.let { FoundMarker(id, it.pos, it.normal, it.top, it.error, sure) }
+        return best.second.let { FoundMarker(id, it.pos, it.normal, it.top, it.error, sure, if (same) null else other.second) }
     }
 
     companion object {
@@ -108,7 +112,11 @@ class MarkerFinder {
             val normal = pose.direction(f.normal)
             val floor = normal.y > 0.7
             val dir = if (floor) pose.direction(f.top) else normal
-            return MarkerSight(f.id, pose.point(f.pos), dir.azimuth, floor, f.pos.length, ms, f.sure, normal)
+            val twin = f.twin?.let { pose.direction(if (floor) it.top else it.normal).azimuth }
+            return MarkerSight(
+                f.id, pose.point(f.pos), dir.azimuth, floor, f.pos.length, ms, f.sure, normal,
+                pose.point(Vec(0.0, 0.0, 0.0)), twin, if (f.twin == null) 1.0 else ((f.twin.error + 0.1) / (f.error + 0.1)).coerceIn(0.5, 4.0)
+            )
         }
     }
 }

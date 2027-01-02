@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -35,7 +36,7 @@ fun wrapAngle(a: Double): Double {
     return r
 }
 
-class MapMarker(val id: Int, var name: String, val pos: Vec, val dir: Double, val floor: Boolean)
+class MapMarker(val id: Int, var name: String, var pos: Vec, var dir: Double, val floor: Boolean)
 /** photo - ім'я файлу зі знімком того, що видно з точки; порожньо - фото нема. */
 class MapPoint(var name: String, val pos: Vec, val heading: Double, var photo: String = "")
 
@@ -43,10 +44,14 @@ class MapPoint(var name: String, val pos: Vec, val heading: Double, var photo: S
  * Одне вимірювання мітки в координатах ARCore.
  * dir - куди дивиться мітка на стіні або куди показує її верх, якщо вона на підлозі.
  * sure - чи можна вірити dir.
+ *
+ * Здалеку квадрат, повернутий трохи ліворуч, виглядає так само, як повернутий праворуч. Тому є ще
+ * twin - дзеркальний напрямок, і better - у скільки разів перший точніше лягає на знімок.
  */
 class MarkerSight(
     val id: Int, val pos: Vec, val dir: Double, val floor: Boolean, val distance: Double, val ms: Long,
-    val sure: Boolean = true, val normal: Vec = Vec(0.0, 1.0, 0.0)
+    val sure: Boolean = true, val normal: Vec = Vec(0.0, 1.0, 0.0),
+    val eye: Vec? = null, val twin: Double? = null, val better: Double = 1.0
 )
 
 /**
@@ -63,6 +68,7 @@ class RoomTracker {
         const val SAVE_SIGHTS = 12            // стільки вимірювань до запису нової мітки
         const val SAVE_SPREAD = 0.05
         const val KNOWN_SIGHTS = 5
+        const val KEEP_SIGHTS = 40
         const val MEMORY_MS = 60_000L         // стільки пам'ятаємо, де бачили мітку
         const val FRESH_MS = 1_500L
         const val BASELINE = 1.0              // дві мітки на такій відстані дають точний поворот
@@ -79,6 +85,10 @@ class RoomTracker {
 
     /** Лінії кімнати, намальовані вручну: край підлоги й вертикальні кути. */
     val edges = mutableListOf<Edge>()
+
+    /** Лінії, які сітка знаходить сама: чи показувати і які з них стерто. */
+    var findLines = true
+    val hidden = mutableListOf<Edge>()
 
     /** Висота підлоги на карті; null - ще не бачили. */
     var floorY: Double? = null
@@ -106,6 +116,21 @@ class RoomTracker {
     var correction = 0.0
         private set
 
+    /** Видиме не сходиться з картою: місцю поки не віримо. */
+    fun doubt() {
+        proven = false
+    }
+
+    /** Знайомі мітки, які видно просто зараз: де вони на карті й де в координатах ARCore. */
+    fun anchors(now: Long): List<Pair<Vec, Vec>> = sights.mapNotNull { (id, list) ->
+        val m = markers[id] ?: return@mapNotNull null
+        if (list.size < 3 || now - list.last().ms > 5000) return@mapNotNull null
+        estimate(list)?.let { m.pos to it.pos }
+    }
+
+    /** На скільки метрів і радіанів нове місце відрізняється від теперішнього. */
+    fun gap(p: RoomMatch.Place): Pair<Double, Double> = position.floorDistance(p.of(camera)) to abs(wrapAngle(p.turn - yaw))
+
     /** Де була кожна точка в координатах ARCore: лише щоб порівняти похибку без міток. */
     private val rawPoints = HashMap<MapPoint, Vec>()
 
@@ -118,18 +143,24 @@ class RoomTracker {
     fun toMap(world: Vec) = world.turned(yaw) + shift
     fun toWorld(map: Vec) = (map - shift).turned(-yaw)
 
-    /** Нова сесія ARCore: її початок координат з картою ще не пов'язаний. */
-    fun startSession() {
+    /**
+     * Нова сесія ARCore: її початок координат з картою ще не пов'язаний.
+     * byRoom - є сітка кімнати, за якою місце знайдеться й без міток.
+     */
+    fun startSession(byRoom: Boolean = false) {
         yaw = 0.0
         shift = Vec(0.0, 0.0, 0.0)
-        located = markers.isEmpty()
+        located = markers.isEmpty() && !byRoom
         if (located) {                          // без міток старі точки прив'язати нема до чого
             points.clear()
             loop.clear()
             edges.clear()
+            hidden.clear()
             north = null
             floorY = null
         }
+        worldFloor = null
+        proven = false
         forgetSights()
         path.clear()
         walked = 0.0
@@ -149,16 +180,29 @@ class RoomTracker {
         points.clear()
         loop.clear()
         edges.clear()
+        hidden.clear()
+        findLines = true
         startSession()
     }
 
-    /** ARCore побачив підлогу на такій висоті (у своїх координатах). */
+    /**
+     * ARCore побачив підлогу на такій висоті (у своїх координатах). Висоту карти ставимо саме за
+     * підлогою: мітка міряє її грубо, а перевішену вище мітку взагалі не слід слухати.
+     */
     fun onFloor(worldY: Double) {
-        if (!located) return
-        val y = worldY + shift.y
-        val old = floorY
-        floorY = if (old == null || abs(old - y) > 0.15) y else old + (y - old) * 0.2
+        val map = floorY
+        if (map == null) {
+            if (located) floorY = worldY + shift.y
+            worldFloor = worldY
+            return
+        }
+        val before = worldFloor
+        worldFloor = if (before == null || abs(before - worldY) > 0.15) worldY else before + (worldY - before) * 0.2
+        shift = Vec(shift.x, map - worldFloor!!, shift.z)
     }
+
+    /** Висота підлоги в координатах ARCore, поки відкритий екран. */
+    private var worldFloor: Double? = null
 
     /** Де промінь із камери торкається підлоги, на карті. Далі 8 м не віримо. */
     fun floorHit(origin: Vec, direction: Vec): Vec? {
@@ -205,8 +249,14 @@ class RoomTracker {
         val list = sights.getOrPut(s.id) { ArrayDeque() }
         // мітка "перескочила" - старі вимірювання вже не про це місце
         if (list.isNotEmpty() && list.last().pos.floorDistance(s.pos) > 1.0) list.clear()
+        // потрібні погляди з різних місць: поки стоїмо, нове вимірювання заступає попереднє
+        val last = list.lastOrNull()
+        val before = if (list.size > 1) list[list.size - 2] else null
+        if (last != null && before != null && list.size > KNOWN_SIGHTS && last.eye != null && s.eye != null && before.eye != null &&
+            (s.eye - before.eye).length < 0.04
+        ) list.removeLast()
         list.addLast(s)
-        while (list.size > 20) list.removeFirst()
+        while (list.size > KEEP_SIGHTS) list.removeFirst()
 
         if (markers[s.id] == null) {
             if (!located || s.distance > SAVE_DISTANCE || list.size < SAVE_SIGHTS) return null
@@ -226,14 +276,76 @@ class RoomTracker {
     private fun estimate(list: Collection<MarkerSight>): Estimate? {
         if (list.isEmpty()) return null
         fun mid(v: List<Double>) = v.sorted()[v.size / 2]
-        val pos = Vec(mid(list.map { it.pos.x }), mid(list.map { it.pos.y }), mid(list.map { it.pos.z }))
-        val good = list.filter { it.sure && it.distance <= YAW_DISTANCE }
-        val dir = if (good.size < KNOWN_SIGHTS) null else {
-            val base = good.last().dir
-            base + mid(good.map { wrapAngle(it.dir - base) })
-        }
+        val rough = Vec(mid(list.map { it.pos.x }), mid(list.map { it.pos.y }), mid(list.map { it.pos.z }))
         val floor = list.count { it.floor } * 2 > list.size
-        return Estimate(pos, dir, floor, mid(list.map { (it.pos - pos).length }), mid(list.map { it.distance }))
+        return Estimate(
+            cross(list) ?: rough, direction(list.filter { it.distance <= YAW_DISTANCE && it.floor == floor }), floor,
+            mid(list.map { (it.pos - rough).length }), mid(list.map { it.distance })
+        )
+    }
+
+    /**
+     * Місце мітки за напрямками на неї з різних боків. Відстань за розміром квадрата хибна, якщо
+     * мітку надруковано трохи меншою, а напрямок точний завжди.
+     */
+    private fun cross(list: Collection<MarkerSight>): Vec? {
+        if (list.any { it.eye == null }) return null
+        val m = Array(3) { DoubleArray(4) }
+        for (s in list) {
+            val eye = s.eye!!
+            val r = s.pos - eye
+            val far = r.length
+            if (far < 0.1) continue
+            val d = doubleArrayOf(r.x / far, r.y / far, r.z / far)
+            val at = doubleArrayOf(s.pos.x, s.pos.y, s.pos.z)
+            val side = 1 / ((0.006 + 0.004 * far) * (0.006 + 0.004 * far))
+            val deep = 1 / ((0.02 + 0.07 * far) * (0.02 + 0.07 * far))
+            for (i in 0..2) for (j in 0..2) {
+                val w = side * ((if (i == j) 1.0 else 0.0) - d[i] * d[j]) + deep * d[i] * d[j]
+                m[i][j] += w
+                m[i][3] += w * at[j]
+            }
+        }
+        for (i in 0..2) {
+            if (abs(m[i][i]) < 1e-9) return null
+            for (k in 0..2) if (k != i) {
+                val f = m[k][i] / m[i][i]
+                for (j in i..3) m[k][j] -= f * m[i][j]
+            }
+        }
+        return Vec(m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2])
+    }
+
+    /**
+     * Куди дивиться мітка. Кожен погляд дає два можливі напрямки: справжній і дзеркальний. Справжній
+     * з різних місць той самий, а дзеркальний щоразу інший, тому береться той, на якому сходяться всі.
+     * null - поки дивимось з одного боку, вибрати не можна: краще зачекати, ніж повернути карту не туди.
+     */
+    private fun direction(list: List<MarkerSight>): Double? {
+        if (list.size < KNOWN_SIGHTS) return null
+        fun support(a: Double) = list.sumOf { s ->
+            fun hit(b: Double, w: Double) = w * exp(-(wrapAngle(a - b) / 0.12).let { it * it })
+            maxOf(hit(s.dir, s.better / (1 + s.better)), s.twin?.let { hit(it, 1 / (1 + s.better)) } ?: hit(s.dir, 1.0))
+        }
+        val all = list.flatMap { listOfNotNull(it.dir, it.twin) }
+        val best = all.maxByOrNull { support(it) } ?: return null
+        val score = support(best)
+        // дзеркальний напрямок є, а дивились лише з одного боку: розрізнити їх нема чим
+        val base = list.last().let { s -> s.eye?.let { (it - s.pos).azimuth } }
+        if (base != null && list.count { it.twin != null && abs(wrapAngle(it.dir - it.twin)) > 0.3 } > list.size / 3) {
+            val looks = list.mapNotNull { s -> s.eye?.let { wrapAngle((it - s.pos).azimuth - base) } }
+            if (looks.max() - looks.min() < 0.2) return null
+        }
+        val rival = all.filter { abs(wrapAngle(it - best)) > 0.3 }.maxOfOrNull { support(it) } ?: 0.0
+        if (score < list.size * 0.3 || rival > score * 0.72) return null
+        // середнє з тих, що зійшлись
+        var x = 0.0
+        var z = 0.0
+        for (s in list) for (b in listOfNotNull(s.dir, s.twin)) if (abs(wrapAngle(b - best)) < 0.2) {
+            x += sin(b)
+            z += cos(b)
+        }
+        return atan2(x, z)
     }
 
     private fun align(now: Long) {
@@ -252,12 +364,20 @@ class RoomTracker {
             val turns = fresh.mapNotNull { (m, e, _) ->
                 if (e.dir == null || m.floor != e.floor) null else wrapAngle(m.dir - e.dir - yaw)
             }
-            if (turns.isEmpty()) {
-                if (!located) return               // мітку видно здалеку: поворот ще ненадійний
-                yaw
-            } else {
-                // одна мітка вимірює поворот грубо, тому вже відомий поворот міняємо потроху
-                yaw + if (located) turns.average() * 0.1 else turns.first()
+            if (!located) {
+                if (turns.isEmpty()) return            // поворот ще ненадійний
+                yaw + turns.first()
+            } else if (turns.isEmpty() || proven || steady) yaw  // поворот, перевірений самою кімнатою, точніший за мітку
+            else {
+                val t = turns.sumOf { sin(it) }.let { s -> atan2(s, turns.sumOf { cos(it) }) }
+                // одна мітка міряє поворот грубо, тому міняємо потроху; велика різниця має повторитись
+                if (abs(t) < 0.35) {
+                    turned = 0
+                    yaw + t * 0.1
+                } else if (++turned > 25) {
+                    turned = 0
+                    yaw + t
+                } else yaw
             }
         }
         // місце - за мітками, які видно зараз, ближчі важать більше
@@ -280,9 +400,58 @@ class RoomTracker {
         }
         jumps = 0
         if (located) correction = jump
+        if (jump > JUMP) path.clear()                     // слід до стрибка вже не про ці місця
         located = true
         yaw = wrapAngle(yaw + wrapAngle(newYaw - yaw) * k)
-        shift = before + (target - before) * k - camera.turned(yaw)
+        place(before + (target - before) * k)
+    }
+
+    /** Ставить телефон у це місце карти; висоту тримає підлога. */
+    private fun place(at: Vec) {
+        val s = at - camera.turned(yaw)
+        val map = floorY
+        val world = worldFloor
+        shift = if (map != null && world != null) Vec(s.x, map - world, s.z) else s
+    }
+
+    private var turned = 0
+
+    /** Іде сканування: одна мітка не повинна повертати карту посеред нього. */
+    var steady = false
+
+    /** Місце підтверджено формою кімнати, а не лише міткою. */
+    var proven = false
+        private set
+
+    /**
+     * Місце за формою кімнати: world -> карта це поворот turn і зсув x, z. Малу різницю поправляємо
+     * плавно, велику - відразу. Мітки, які видно, звіряємо: неправильно записані виправляємо.
+     */
+    fun byRoom(turn: Double, x: Double, z: Double, now: Long): List<MapMarker> {
+        val before = position
+        val target = camera.turned(turn) + Vec(x, 0.0, z)
+        val off = before.floorDistance(target)
+        val angle = wrapAngle(turn - yaw)
+        val k = if (!located || off > 0.35 || abs(angle) > 0.14) 1.0 else 0.4
+        yaw = wrapAngle(yaw + angle * k)
+        place(Vec(before.x + (target.x - before.x) * k, before.y, before.z + (target.z - before.z) * k))
+        if (located) correction = off
+        if (off > 0.35) path.clear()
+        located = true
+        proven = true
+        jumps = 0
+        val moved = ArrayList<MapMarker>()
+        for ((id, list) in sights) {
+            val m = markers[id] ?: continue
+            if (list.size < KNOWN_SIGHTS || now - list.last().ms > 4000) continue
+            val e = estimate(list) ?: continue
+            val at = e.pos.turned(turn) + Vec(x, shift.y, z)
+            // кут у карті міг бути записаний дзеркальним
+            e.dir?.let { m.dir = wrapAngle(it + turn) }
+            if (m.pos.floorDistance(at) > 0.3) moved += m
+            if (m.pos.floorDistance(at) > 0.03) m.pos = at
+        }
+        return moved
     }
 
     /** Поворот карти за двома чи більше мітками: напрямок між ними набагато точніший. */

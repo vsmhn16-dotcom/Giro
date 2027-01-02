@@ -22,7 +22,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Як координати ARCore лягають на карту: копія для інших потоків. */
-class MapFrame(private val yaw: Double, private val shift: Vec) {
+class MapFrame(val yaw: Double, val shift: Vec) {
     fun toMap(world: Vec) = world.turned(yaw) + shift
     fun turn(direction: Vec) = direction.turned(yaw)
 }
@@ -243,6 +243,13 @@ class Scan(size: Double = 0.05) {
     /** Лінії, які намалювала людина, і наскільки рівняти квадратики вздовж ліній, 0..1. */
     private var drawn = listOf<Edge>()
     var share = 0.0
+
+    /** Наскільки рівняти підлогу й прибирати з неї дрібні нерівності, 0..1. */
+    var floorShare = 0.0
+
+    /** Чи шукати лінії в самій сітці; hidden - знайдені лінії, які людина стерла. */
+    var findLines = true
+    var hidden = listOf<Edge>()
 
     /** Висота підлоги в останній сітці. */
     var floorY: Double? = null
@@ -499,6 +506,12 @@ class Scan(size: Double = 0.05) {
             c.hits[i] += hits
             c.frames[i] = max(c.frames[i], frames)
         }
+    }
+
+    /** Кілька певних квадратиків поруч: лише для перевірок. */
+    internal fun sprinkle(at: Vec, normal: Vec, n: Int) {
+        val (u, _) = sides(normal)
+        for (k in 0 until n) patch((at + u * (k * size)).turned(turn), normal.turned(turn), size, 1, 20, 10)
     }
 
     /** Інший розмір квадратика, метри. */
@@ -1104,7 +1117,9 @@ class Scan(size: Double = 0.05) {
      */
     class Mesh(
         val data: ByteBuffer, val vertices: Int, val center: Vec, val radius: Double, val areas: DoubleArray,
-        val edges: List<Edge>, val floorY: Double?, val plan: Plan
+        val edges: List<Edge>, val floorY: Double?, val plan: Plan,
+        /** Квадратики без рівняння: за ними звіряємо місце. */
+        val raw: Tiles
     )
 
     /** Сітка згори: кольори 5 см на піксель, x0 і z0 - лівий верхній кут на карті. */
@@ -1177,11 +1192,66 @@ class Scan(size: Double = 0.05) {
     fun mesh(): Mesh {
         val raw = tiles()
         val floor = floorY ?: drawn.firstOrNull { !it.upright }?.a?.y ?: return mesh(raw, drawn)
-        val edges = Edges.together(drawn, if (floorY == null) emptyList() else Edges.fromTiles(raw, size, floor, turn))
-        return mesh(Edges.align(raw, edges, share, size, floor), edges)
+        val found = if (floorY == null || !findLines) emptyList() else Edges.fromTiles(raw, size, floor, turn).filter { f -> hidden.none { Edges.same(it, f) } }
+        val edges = Edges.together(drawn, found)
+        val level = Edges.floor(Edges.align(raw, edges, share, size, floor), edges, floorShare, size, floor, turn)
+        return mesh(level, edges, raw)
     }
 
-    fun mesh(t: Tiles, edges: List<Edge> = emptyList()): Mesh {
+    /**
+     * Стирає дрібне сміття: шматки не більші за most квадратиків, які ні до чого не торкаються.
+     * За раз - частку part від усіх таких шматків, найменші спершу. Повертає, скільки стерто
+     * і скільки ще лишилось.
+     */
+    fun dust(part: Double, most: Int): Pair<Int, Int> {
+        val t = tiles()
+        val at = LongArray(t.n)
+        val where = HashMap<Long, ArrayList<Int>>()
+        for (i in 0 until t.n) {
+            val p = t.place(i).turned(turn)
+            at[i] = keyOf(p.x, p.y, p.z)
+            where.getOrPut(at[i]) { ArrayList(1) } += i
+        }
+        val seen = BooleanArray(t.n)
+        val small = ArrayList<List<Int>>()
+        for (s in 0 until t.n) {
+            if (seen[s]) continue
+            val dim = t.kindOf(s) == Kind.UNKNOWN            // сіре зі справжнім не зв'язує
+            val piece = ArrayList<Int>()
+            val queue = ArrayDeque<Int>()
+            queue.addLast(s)
+            seen[s] = true
+            while (queue.isNotEmpty()) {
+                val i = queue.removeFirst()
+                piece += i
+                for (dx in -1..1) for (dy in -1..1) for (dz in -1..1) for (j in where[at[i] + dx * DX + dy * DY + dz * DZ] ?: continue) {
+                    if (seen[j] || (t.kindOf(j) == Kind.UNKNOWN) != dim) continue
+                    seen[j] = true
+                    queue.addLast(j)
+                }
+            }
+            if (piece.size <= most) small += piece
+        }
+        if (small.isEmpty()) return 0 to 0
+        val n = ceil(small.size * part).toInt().coerceIn(1, small.size)
+        val gone = HashSet<Long>()
+        val reach = ceil(0.09 / size - 0.01).toInt() + 1
+        for (piece in small.sortedBy { it.size }.take(n)) for (i in piece) {
+            // разом із рядами, які сховались за цим квадратиком
+            val d = Vec(t.dir[i * 3].toDouble(), t.dir[i * 3 + 1].toDouble(), t.dir[i * 3 + 2].toDouble()).turned(turn)
+            val a = if (abs(d.y) >= abs(d.x) && abs(d.y) >= abs(d.z)) 1 else if (abs(d.x) >= abs(d.z)) 0 else 2
+            for (o in -reach..reach) gone += at[i] + STEP[a] * o
+        }
+        cells.removeIf { cells.key[it] in gone }
+        for (i in 0 until guess.n) if (guess.key[i] in gone) {
+            guess.free[i] = 50
+            guess.hits[i] = 0
+        }
+        kept.removeAll { p -> p.at.turned(turn).let { keyOf(it.x, it.y, it.z) } in gone }
+        return n to small.size - n
+    }
+
+    fun mesh(t: Tiles, edges: List<Edge> = emptyList(), raw: Tiles = t): Mesh {
         val data = ByteBuffer.allocateDirect(max(1, t.n) * 6 * 20).order(ByteOrder.nativeOrder())
         val areas = DoubleArray(KINDS.size)
         val low = doubleArrayOf(1e9, 1e9, 1e9)
@@ -1219,7 +1289,7 @@ class Scan(size: Double = 0.05) {
         }
         val a = Vec(low[0], low[1], low[2])
         val b = Vec(high[0], high[1], high[2])
-        return Mesh(data, t.n * 6, (a + b) * 0.5, (b - a).length / 2, areas, edges, floorY, plan(t))
+        return Mesh(data, t.n * 6, (a + b) * 0.5, (b - a).length / 2, areas, edges, floorY, plan(t), raw)
     }
 
     /** Усі виміри текстом: щоб надіслати на перевірку й точніше підібрати межі видів. */

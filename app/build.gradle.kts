@@ -71,6 +71,7 @@ dependencies {
     testImplementation("org.openpnp:opencv:4.9.0-0")
     // відкриває екрани без телефона: щоб APK, який падає відразу, не вийшов
     testImplementation("org.robolectric:robolectric:4.13")
+    testImplementation("org.khronos:opengl-api:gl1.1-android-2.1_r1")
 }
 
 tasks.withType<Test> {

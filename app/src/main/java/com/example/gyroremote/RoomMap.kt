@@ -36,7 +36,8 @@ fun wrapAngle(a: Double): Double {
 }
 
 class MapMarker(val id: Int, var name: String, val pos: Vec, val dir: Double, val floor: Boolean)
-class MapPoint(var name: String, val pos: Vec, val heading: Double)
+/** photo - ім'я файлу зі знімком того, що видно з точки; порожньо - фото нема. */
+class MapPoint(var name: String, val pos: Vec, val heading: Double, var photo: String = "")
 
 /**
  * Одне вимірювання мітки в координатах ARCore.
@@ -73,6 +74,15 @@ class RoomTracker {
     val markers = sortedMapOf<Int, MapMarker>()
     val points = mutableListOf<MapPoint>()
 
+    /** Кути периметра на підлозі, у порядку, в якому їх намальовано. Лінія замкнена. */
+    val loop = mutableListOf<Vec>()
+
+    /** Висота підлоги на карті; null - ще не бачили. */
+    var floorY: Double? = null
+
+    /** Куди на карті північ; null - не задано. */
+    var north: Double? = null
+
     /** Чи знаємо, як координати ARCore лягають на карту. */
     var located = true
         private set
@@ -99,6 +109,9 @@ class RoomTracker {
     val position get() = toMap(camera)
     val heading get() = wrapAngle(cameraDir + yaw)
 
+    /** Копія зв'язку світу ARCore з картою для інших потоків. */
+    val frame get() = MapFrame(yaw, shift)
+
     fun toMap(world: Vec) = world.turned(yaw) + shift
     fun toWorld(map: Vec) = (map - shift).turned(-yaw)
 
@@ -107,7 +120,12 @@ class RoomTracker {
         yaw = 0.0
         shift = Vec(0.0, 0.0, 0.0)
         located = markers.isEmpty()
-        if (located) points.clear()             // без міток старі точки прив'язати нема до чого
+        if (located) {                          // без міток старі точки прив'язати нема до чого
+            points.clear()
+            loop.clear()
+            north = null
+            floorY = null
+        }
         forgetSights()
         path.clear()
         walked = 0.0
@@ -125,7 +143,28 @@ class RoomTracker {
     fun clear() {
         markers.clear()
         points.clear()
+        loop.clear()
         startSession()
+    }
+
+    /** ARCore побачив підлогу на такій висоті (у своїх координатах). */
+    fun onFloor(worldY: Double) {
+        if (!located) return
+        val y = worldY + shift.y
+        val old = floorY
+        floorY = if (old == null || abs(old - y) > 0.15) y else old + (y - old) * 0.2
+    }
+
+    /** Де промінь із камери торкається підлоги, на карті. Далі 8 м не віримо. */
+    fun floorHit(origin: Vec, direction: Vec): Vec? {
+        val floor = floorY ?: return null
+        val o = toMap(origin)
+        val d = direction.turned(yaw)
+        if (d.y > -0.02) return null
+        val k = (floor - o.y) / d.y
+        if (k <= 0) return null
+        val hit = o + d * k
+        return if (hit.floorDistance(o) > 8) null else hit
     }
 
     fun onCamera(world: Vec, direction: Double) {

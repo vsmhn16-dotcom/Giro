@@ -53,6 +53,11 @@ class CameraPicture {
         return s
     }
 
+    /** Кадр не малювали, але екран міг повернутись: не пропускаємо цього. */
+    fun skip(frame: Frame) {
+        if (frame.hasDisplayGeometryChanged()) ready = false
+    }
+
     fun draw(frame: Frame) {
         if (frame.hasDisplayGeometryChanged() || !ready) {
             quad.position(0)

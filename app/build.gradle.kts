@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.gyroremote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
         // лише 64-бітні телефони: інакше APK був би втричі більший
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -45,6 +45,9 @@ dependencies {
     implementation("com.github.mik3y:usb-serial-for-android:3.7.0")
     implementation("com.google.ar:core:1.46.0")
     implementation("org.opencv:opencv:4.9.0")
+    // розпізнавання мови без інтернету
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.openpnp:opencv:4.9.0-0")

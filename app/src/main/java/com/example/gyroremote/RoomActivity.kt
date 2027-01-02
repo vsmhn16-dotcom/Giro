@@ -1,16 +1,22 @@
 package com.example.gyroremote
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.net.Uri
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,22 +25,29 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.google.android.material.button.MaterialButton
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
+import com.google.ar.core.Frame
+import com.google.ar.core.Plane
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingFailureReason
 import com.google.ar.core.TrackingState
@@ -45,45 +58,72 @@ import com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationExceptio
 import org.opencv.android.OpenCVLoader
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import java.io.File
+import java.io.IOException
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
- * Телефон рахує своє місце в кімнаті, впізнає мітки ArUco, запам'ятовує точки, показує
- * дорогу до них і везе туди робота.
+ * Екран камери: телефон рахує своє місце в кімнаті, веде робота до точок і по периметру,
+ * слухає голос і стежить за перешкодами.
  *
- * Мотори вмикає лише палець, галочкою "Нога є". Поки робот їде сам, будь-який дотик до
- * екрана або кнопка гучності - стоп. Закрили екран, згасла камера чи зник зв'язок -
- * команди перестають іти, і плата зупиняє робота сама.
+ * Мотори вмикає лише палець, кнопкою "Нога". Поки робот їде сам, будь-який дотик до
+ * екрана, кнопка гучності або слово "стоп" - зупинка. Закрили екран, згасла камера чи
+ * зник зв'язок - команди перестають іти, і плата зупиняє робота сама.
  */
 class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     private companion object {
         const val DETECT_EVERY_MS = 150L
+        const val DEPTH_EVERY_MS = 200L
+        const val FLOOR_EVERY_MS = 500L
         const val SHOW_MARKER_MS = 700L
+        const val ON = 0xFF2E7D32.toInt()
+        const val OFF = 0xB0202020.toInt()
+        const val STOP = 0xFFD32F2F.toInt()
+        const val PICKED = 0xFF1565C0.toInt()
     }
 
     private lateinit var surface: GLSurfaceView
+    private lateinit var wideView: TextureView
+    private lateinit var wide: WideCamera
     private lateinit var overlay: RoomOverlay
     private lateinit var map: RoomMapView
     private lateinit var status: TextView
+    private lateinit var confirm: View
     private lateinit var guide: TextView
+    private lateinit var editBar: LinearLayout
+    private lateinit var mainBar: LinearLayout
+    private lateinit var foot: View
+    private lateinit var loopButton: View
+    private lateinit var parkButton: View
+    private lateinit var voiceButton: View
+    private lateinit var cameraButton: View
+    private lateinit var gridButton: View
     private var mapBig = false
-    private lateinit var foot: CheckBox
-    private var syncingFoot = false
 
     private val tracker = RoomTracker()
     private lateinit var store: MapStore
     private var target: MapPoint? = null
 
     private val pilot = Pilot()
-    private var holding = false                 // автопілот уже вмикали: між поїздками тримаємо робота на місці
-    private val beeper by lazy { ToneGenerator(AudioManager.STREAM_MUSIC, 90) }
+    private val driver = Driver(pilot)
+    private var lastTask: ((Long) -> Unit)? = null        // що продовжувати після СТОП
+    private val beeper = Beeper()
+    private val alarms = Alarms()
+    private val trip = TripLog()
     private var beeped = 0
+    private var footShown: Boolean? = null
     private val ticker = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
@@ -91,39 +131,114 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             ticker.postDelayed(this, 100)
         }
     }
+
+    // частота кадрів
+    private val pace = Pace()
+    private var frameMs = 33L
+    private var parked = false
+    private var drawnMs = 0L
+    private var posedMs = 0L
+    private val frames = object : Runnable {
+        override fun run() {
+            ticker.postDelayed(this, nextFrame())
+        }
+    }
     private val seen = HashMap<Int, MarkerSight>()
     private var notice = ""
     private var noticeUntil = 0L
+    private var trackedMs = 0L
+
+    // периметр
+    private var clockwise = true
+    private var laps = 1
+
+    // парктронік
+    private val parkPrefs by lazy { getSharedPreferences("park", Context.MODE_PRIVATE) }
+    private val rule = ParkRule()
+    private val obstacles = Obstacles()
+    @Volatile private var parkOn = false
+    private var parkBrake = true
+    private var hasDepth = false
+    private var obstacle: Double? = null
+    private var obstacleMs = 0L
+    private var lastDepthStamp = 0L
+    private var parkBeepMs = 0L
+
+    // 3D-сітка: сам скан живе лише в потоці worker, решта бачить готову сітку
+    private val scan = Scan()
+    @Volatile private var mesh: Scan.Mesh? = null
+    @Volatile private var scanning = false
+    @Volatile private var gridOnVideo = false
+    @Volatile private var gridAlpha = 0.6f
+    private var scanText = ""
+    private var scanEye: Vec? = null
+    private var scanTurn = 0.0
+    private var lastFacesMs = 0L
+    private val meshing = AtomicBoolean(false)
+    @Volatile private var gridLoose = false                  // міток не було: стара сітка вже не прив'язана до кімнати
+    private var looseBefore = false
+    @Volatile private var meshPauseMs = 1000L
+    @Volatile private var gridFits = false                   // положення на карті відоме, сітка стане на місце
+    @Volatile private var frameOfMap = tracker.frame
+    @Volatile private var mapToWorld = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+
+    /** Погляд на 3D-кімнату збоку: поворот, нахил, відстань. null - звичайне відео. */
+    private class Orbit(val turn: Double, val lift: Double, val far: Double)
+    @Volatile private var orbit: Orbit? = null
+
+    // фото точки: наступний кадр віддаємо сюди
+    @Volatile private var photoWanted: ((Bitmap) -> Unit)? = null
+
+    // голос
+    private lateinit var voice: Voice
+    private var naming = false                            // чекаємо назву точки
+    private var namingUntil = 0L
+    private var question: (() -> Unit)? = null            // що зробити після «так»
+    private var questionUntil = 0L
+    private var heardLabel: TextView? = null
 
     @Volatile private var session: Session? = null
     private var installAsked = false
     private var cameraAsked = false
-    private var running = false
+    @Volatile private var running = false
+    @Volatile private var glReady = false
     private var openCvReady = false
+    private var lens: WideCamera.Lens? = null             // null - основна камера з ARCore
 
     // потік GL
     private val picture = CameraPicture()
+    private val gridPicture = GridPicture()
     private var viewWidth = 1
     private var viewHeight = 1
     @Volatile private var displayChanged = true
     private var lastDetectMs = 0L
+    private var lastDepthMs = 0L
+    private var lastFloorMs = 0L
+    @Volatile private var floorWorldY = Double.NaN
 
-    // пошук міток іде у своєму потоці, щоб відео не смикалось
+    // важкі розрахунки йдуть у своєму потоці, щоб відео не смикалось
     private val worker = Executors.newSingleThreadExecutor()
     private val detecting = AtomicBoolean(false)
+    private val measuring = AtomicBoolean(false)
     private val finder by lazy { MarkerFinder() }
     @Volatile private var markerSide = 0.15
     private val framePosted = AtomicBoolean(false)
 
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (!granted) status.text = "Без дозволу на камеру нічого не вийде. Дай його: Меню → Дозволи"
+        if (!granted) status.text = "Без дозволу на камеру нічого не вийде. Дай його: ⚙️ → Дозволи"
     }
+    private val askMicrophone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) listenNow() else toast("Без дозволу на мікрофон робот не чутиме команд")
+    }
+    private val askStorage = registerForActivityResult(ActivityResultContracts.RequestPermission()) { showMaps() }
+    private val pickMap = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) importMap(uri) }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
             displayChanged = true
+            if (lens != null) wideView.post { wide.fit() }
         }
     }
 
@@ -135,12 +250,33 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         store.loadPilot(pilot)
         markerSide = store.markerMm / 1000.0
         tracker.startSession()
+        pace.driveFps = parkPrefs.getInt("driveFps", 30)
+        pace.parkPerMinute = parkPrefs.getInt("parkFrames", 120)
+        clockwise = parkPrefs.getBoolean("clockwise", true)
+        laps = parkPrefs.getInt("laps", 1)
         openCvReady = OpenCVLoader.initLocal()
+        voice = Voice(this)
+        voice.onText = { onHeard(it) }
+        voice.onStop = { onVoiceStop() }
+        voice.onState = { s ->
+            say(s)
+            heardLabel?.text = s
+            showToggles()
+        }
         buildScreen()
+        loadPark()
+        gridAlpha = parkPrefs.getInt("gridAlpha", 60) / 100f
+        gridOnVideo = parkPrefs.getBoolean("grid", false)
+        gridLoose = tracker.markers.isEmpty()
+        loadGrid()
+        refreshRoute()
+        showToggles()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    // ==================== Вигляд екрана ====================
 
     private fun buildScreen() {
         val root = FrameLayout(this)
@@ -148,234 +284,337 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             preserveEGLContextOnPause = true
             setEGLContextClientVersion(2)
             setRenderer(this@RoomActivity)
-            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY  // кадри просить nextFrame()
         }
+        wideView = TextureView(this).apply { visibility = View.GONE }
+        wide = WideCamera(this, wideView) { toast(it) }
         overlay = RoomOverlay(this)
+        overlay.buttons = dp(68 + 54 + 10)                   // дві смуги кнопок унизу
+        overlay.onFloor = { onFloorTouched(it) }
+        overlay.onPark = { savePark() }
+        overlay.onOrbit = { turn, lift, zoom -> moveOrbit(turn, lift, zoom) }
         map = RoomMapView(this)
+        map.onEdited = { loopChanged() }
         map.setOnClickListener {
             mapBig = !mapBig
             placeMap()
         }
-        status = label(14f)
-        guide = label(20f).apply {
+        status = label(13f)
+        guide = label(18f).apply {
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
+        confirm = icon("👌", "Зрозумів", STOP) { alarms.confirm() }.apply { visibility = View.GONE }
 
         val match = FrameLayout.LayoutParams.MATCH_PARENT
         val wrap = FrameLayout.LayoutParams.WRAP_CONTENT
         root.addView(surface, FrameLayout.LayoutParams(match, match))
+        root.addView(wideView, FrameLayout.LayoutParams(match, match))
         root.addView(overlay, FrameLayout.LayoutParams(match, match))
         root.addView(map)
-        root.addView(status, FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
+        val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        top.addView(status, LinearLayout.LayoutParams(match, wrap))
+        top.addView(confirm, LinearLayout.LayoutParams(dp(120), dp(64)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(8) })
+        root.addView(top, FrameLayout.LayoutParams(match, wrap, Gravity.TOP))
 
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         bottom.addView(guide, LinearLayout.LayoutParams(match, wrap))
-        bottom.addView(driveRow(), LinearLayout.LayoutParams(match, wrap))
-        val row = LinearLayout(this)
-        fun button(title: String, action: () -> Unit) = row.addView(
-            MaterialButton(this).apply {
-                text = title
-                textSize = 13f
-                isAllCaps = false
-                setPadding(dp(2), 0, dp(2), 0)
-                setOnClickListener { action() }
-            },
-            LinearLayout.LayoutParams(0, dp(56), 1f).apply { setMargins(dp(2), 0, dp(2), 0) }
-        )
-        button("+ Точка") { askNewPoint() }
-        button("Куди йти") { askTarget() }
-        button("Перевірка") { askCheck() }
-        button("Меню") { showMenu() }
-        bottom.addView(row, LinearLayout.LayoutParams(match, wrap))
+        editBar = row()
+        editBar.visibility = View.GONE
+        bottom.addView(editBar, LinearLayout.LayoutParams(match, wrap))
+
+        val big = row()
+        foot = icon("👣", "Нога", OFF, 30f) { tapFoot() }
+        foot.setOnLongClickListener {
+            if (Board.motors) askMotors(false)               // аварійно: без запитань
+            true
+        }
+        add(big, foot, 68, 1f)
+        add(big, icon("▶️", "Їхати", ON, 30f) { askDrive() }, 68, 1f)
+        val stop = icon("🛑", "СТОП", STOP, 34f) { stopDriving("Зупинено") }
+        stop.setOnLongClickListener {
+            releaseRobot()
+            true
+        }
+        add(big, stop, 68, 1.6f)
+        bottom.addView(big, LinearLayout.LayoutParams(match, wrap))
+
+        val small = row()
+        mainBar = small
+        loopButton = icon("🔲", "Периметр") { toggleLoopEditor() }
+        parkButton = icon("🚧", "Парктронік") { showPark() }
+        voiceButton = icon("🎤", "Голос") { showVoice() }
+        cameraButton = icon("📷", "Камера") { chooseCamera() }
+        add(small, icon("📍", "+ Точка") { askNewPoint() })
+        add(small, loopButton)
+        add(small, icon("🗺️", "Карти") { openMaps() })
+        gridButton = icon("🕸️", "Сітка") { showGrid() }
+        add(small, gridButton)
+        add(small, parkButton)
+        add(small, voiceButton)
+        add(small, cameraButton)
+        add(small, icon("⚙️", "Меню") { showMenu() })
+        bottom.addView(small, LinearLayout.LayoutParams(match, wrap))
         root.addView(bottom, FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM))
         setContentView(root)
         placeMap()
         status.text = "Запускаю камеру..."
     }
 
-    private fun driveRow(): View {
-        val row = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xB0000000.toInt())
-        }
-        foot = CheckBox(this).apply {
-            text = "Нога є"
-            textSize = 16f
-            setTextColor(0xFFFFFFFF.toInt())
-            isSaveEnabled = false
-            setOnCheckedChangeListener { _, on -> if (!syncingFoot) askMotors(on) }
-        }
-        row.addView(foot, LinearLayout.LayoutParams(0, dp(60), 1f).apply { marginStart = dp(8) })
-        fun big(title: String, color: Int, weight: Float, action: () -> Unit) = row.addView(
-            MaterialButton(this).apply {
+    private fun row() = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setBackgroundColor(0x80000000.toInt())
+        setPadding(dp(1), dp(1), dp(1), dp(1))
+    }
+
+    private fun add(row: LinearLayout, v: View, height: Int = 54, weight: Float = 1f) =
+        row.addView(v, LinearLayout.LayoutParams(0, dp(height), weight).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) })
+
+    /** Кнопка: велика іконка і дрібний підпис під нею. */
+    private fun icon(picture: String, title: String, color: Int = OFF, size: Float = 22f, action: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            contentDescription = title
+            paint(this, color)
+            addView(TextView(context).apply {
+                text = picture
+                textSize = size
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+            })
+            addView(TextView(context).apply {
                 text = title
-                textSize = 17f
-                isAllCaps = false
-                backgroundTintList = ColorStateList.valueOf(color)
+                textSize = 8f
+                maxLines = 1
+                gravity = Gravity.CENTER
+                includeFontPadding = false
                 setTextColor(0xFFFFFFFF.toInt())
-                setOnClickListener { action() }
-            },
-            LinearLayout.LayoutParams(0, dp(60), weight).apply { setMargins(dp(4), 0, dp(4), 0) }
-        )
-        big("Їхати", 0xFF2E7D32.toInt(), 1f) { askDrive() }
-        big("СТОП", 0xFFD32F2F.toInt(), 1.2f) { stopDriving("Зупинено") }
-        return row
+            })
+            setOnClickListener { action() }
+        }
+
+    private fun paint(v: View, color: Int) {
+        v.background = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun showToggles() {
+        paint(loopButton, if (overlay.edit == Edit.LOOP) PICKED else OFF)
+        paint(parkButton, if (parkOn) ON else OFF)
+        paint(voiceButton, if (voice.listening) (if (voice.locked) PICKED else ON) else OFF)
+        paint(gridButton, if (scanning) STOP else if (orbit != null) PICKED else if (gridOnVideo) ON else OFF)
+        paint(cameraButton, if (lens != null) PICKED else OFF)
     }
 
     private fun label(size: Float) = TextView(this).apply {
         textSize = size
         setTextColor(0xFFFFFFFF.toInt())
         setBackgroundColor(0xB0000000.toInt())
-        setPadding(dp(10), dp(6), dp(10), dp(6))
+        setPadding(dp(10), dp(4), dp(10), dp(4))
     }
 
     private fun placeMap() {
-        val side = resources.displayMetrics.let { minOf(it.widthPixels, it.heightPixels) }
-        val size = if (mapBig) side * 9 / 10 else dp(130)
+        val m = resources.displayMetrics
+        val size = if (mapBig) minOf(m.widthPixels * 95 / 100, m.heightPixels * 55 / 100) else dp(120)
         map.layoutParams = FrameLayout.LayoutParams(size, size, if (mapBig) Gravity.CENTER else Gravity.END or Gravity.TOP)
-            .apply { if (!mapBig) setMargins(0, dp(96), dp(8), 0) }
+            .apply { if (!mapBig) setMargins(0, dp(100), dp(6), 0) else bottomMargin = dp(60) }
     }
 
-    // ==================== Їзда ====================
+    // ==================== Мотори і СТОП ====================
+
+    private fun tapFoot() {
+        if (!Board.motors) {
+            askMotors(true)
+            return
+        }
+        AlertDialog.Builder(this).setTitle("Вимкнути мотори?")
+            .setMessage("Робот перестане тримати баланс і впаде. Притримай його рукою.\n\nАварійно, без запитання: довге натискання на 👣.")
+            .setPositiveButton("Вимкнути") { _, _ -> askMotors(false) }
+            .setNegativeButton("Ні", null).show()
+    }
 
     private fun askMotors(on: Boolean) {
         val send = Board.send
         if (send == null || !Board.online) {
             toast("Плата не підключена. Повернись на головний екран і підключи її")
-        } else {
-            if (!on) {
-                pilot.stop("")
-                holding = false
-                Board.release()
-            }
-            Board.notice = ""
-            send("F:${if (on) 1 else 0}\n")
+            return
         }
-        showMotors()                             // галочка показує стан плати, а не бажання
+        if (!on) {
+            driver.release()
+            Board.release()
+            alarms.userMotorsOff()
+        }
+        Board.notice = ""
+        send("F:${if (on) 1 else 0}\n")
     }
 
     private fun showMotors() {
-        val on = Board.online && Board.motors
-        if (foot.isChecked == on) return
-        syncingFoot = true
-        foot.isChecked = on
-        syncingFoot = false
+        val on = Board.online && Board.motors                // показуємо стан плати, а не бажання
+        if (footShown == on) return
+        footShown = on
+        paint(foot, if (on) ON else OFF)
     }
 
+    /** Зупинитись і стояти. Повторні натискання нічого не псують. */
     private fun stopDriving(why: String) {
-        if (pilot.active) {
-            pilot.stop(why)
-            say(why)
-        } else if (holding) {                    // вже стоїть - другий СТОП повністю віддає робота материнці
-            holding = false
-            Board.release()
-            say("Автопілот вимкнено, баланс тримає материнка")
-        }
-        drive()                                  // нульова команда йде відразу, не чекаючи черги
+        val was = pilot.active
+        Board.drive(driver.stop(why))                        // нульова команда готова відразу
+        drive()
+        if (was) finishTrip(why)
+        say(why)
+    }
+
+    private fun releaseRobot() {
+        driver.release()
+        Board.release()
+        say("Автопілот вимкнено, баланс тримає материнка")
     }
 
     /** Чому зараз їхати не можна; null - можна. */
     private fun whyNotDrive(): String? = when {
+        lens != null -> "Місце рахує лише стандартна камера. Перемкни 📷"
         !Board.online -> "Плата не підключена. Повернись на головний екран і підключи її"
         Board.mode != Board.MODE_STICKS -> "На головному екрані вибери режим «1 гіроплата + стіки»"
-        !Board.motors -> "Постав робота рівно і увімкни галочку «Нога є»"
+        !Board.motors -> "Постав робота рівно і торкнись кнопки 👣 Нога"
         !Board.wheelsKnown -> "Плата ще не знає напрямку коліс. Поїздь стіком прямо вперед-назад кілька разів"
+        !running || !tracker.located -> "Спершу телефон має зрозуміти, де він. Дивись підказку зверху"
+        !pilot.learned -> "Спершу робот має вивчити свій рух: торкнись ▶️ Їхати"
         else -> null
     }
 
+    // ==================== Їзда ====================
+
     private fun askDrive() {
-        whyNotDrive()?.let {
-            toast(it)
+        val why = whyNotDrive()
+        if (why != null && (pilot.learned || !why.contains("вивчити"))) {
+            toast(why)
             return
         }
-        if (!ready()) return
         if (!pilot.learned) {
             AlertDialog.Builder(this).setTitle("Спершу вивчу рух")
                 .setMessage("Робот трохи повернеться на місці, потім проїде до пів метра вперед або назад. Так телефон дізнається, де в робота перед.\n\nЗвільни метр навколо і стій поруч. Зупинити: торкнись екрана будь-де.")
-                .setPositiveButton("Почати") { _, _ -> start { pilot.learn(it) } }
+                .setPositiveButton("Почати") { _, _ -> start("вивчення руху", false) { pilot.learn(it) } }
                 .setNegativeButton("Не зараз", null).show()
             return
         }
-        val names = listOf("1 метр прямо") + tracker.points.map {
-            String.format(Locale.US, "%s  (%.1f м)", it.name, tracker.position.floorDistance(it.pos))
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        lastTask?.let { task -> items += "⏯ Продовжити" to { start("продовження", true, task) } }
+        items += "⬆️ 1 метр прямо" to { driveMeter() }
+        if (overlay.route != null) items += "🔲 Периметр ${if (clockwise) "за годинником" else "проти годинника"}, кіл: ${lapsText()}" to { driveLoop(clockwise, laps) }
+        for (p in tracker.points) {
+            items += String.format(Locale.US, "📍 %s  (%.1f м)", p.name, tracker.position.floorDistance(p.pos)) to { driveTo(p) }
         }
-        choose("Куди їхати?", names) { i ->
-            val p = tracker.points.getOrNull(i - 1)
-            target = p
-            val goal = p?.pos ?: (tracker.position + Vec(Math.sin(tracker.heading), 0.0, Math.cos(tracker.heading)))
-            start { pilot.driveTo(goal, it) }
-        }
+        choose("Куди їхати?", items.map { it.first }) { items[it].second() }
     }
 
-    private fun start(action: (Long) -> Unit) {
-        whyNotDrive()?.let {
+    private fun driveMeter() {
+        val goal = tracker.position + Vec(sin(tracker.heading), 0.0, cos(tracker.heading))
+        target = null
+        start("1 метр прямо", true) { pilot.driveTo(goal, it) }
+    }
+
+    private fun driveTo(p: MapPoint) {
+        target = p
+        start("до точки ${p.name}", true) { pilot.driveTo(p.pos, it) }
+    }
+
+    private fun driveLoop(clockwise: Boolean, laps: Int): Boolean {
+        if (Loop.crosses(tracker.loop)) {
+            toast("Лінія периметра перетинає сама себе. Виправ кути")
+            return false
+        }
+        val loop = Loop.of(tracker.loop, clockwise)
+        if (loop == null) {
+            toast("Намалюй периметр: щонайменше 3 кути")
+            return false
+        }
+        overlay.route = loop
+        map.route = loop
+        target = null
+        start("периметр", true) { pilot.follow(loop, laps, it) }
+        return true
+    }
+
+    private fun start(title: String, remember: Boolean, task: (Long) -> Unit) {
+        whyNotDrive()?.takeIf { pilot.learned || !it.contains("вивчити") }?.let {
             toast(it)
             return
         }
-        holding = true
+        closeEditor()
+        if (remember) lastTask = task
         beeped = 0
         Board.notice = ""
-        action(SystemClock.elapsedRealtime())
+        val now = SystemClock.elapsedRealtime()
+        trip.start(now, title)
+        driver.start { task(now) }
+    }
+
+    private fun finishTrip(message: String) {
+        store.savePilot(pilot)
+        if (trip.empty) return
+        val text = trip.finish(message)
+        val name = trip.fileName()
+        worker.execute {
+            try {
+                store.writeFile(name, text)
+            } catch (_: IOException) {
+                // журнал - не причина зупиняти роботу
+            }
+        }
     }
 
     /** 10 разів на секунду: що робити роботу просто зараз. */
     private fun drive() {
         showMotors()
         val now = SystemClock.elapsedRealtime()
-        if (!running || !Board.online || !Board.motors) {
-            if (pilot.active) {
-                pilot.stop(if (!Board.online) "Стоп: зник зв'язок із платою" else Board.notice.ifEmpty { "Стоп: мотори вимкнено" })
-                say(pilot.message)
-            }
-            if (!Board.motors) holding = false
-            Board.release()
-            return
-        }
-        if (!holding) return
+        watchPark(now)
+        watchAlarms(now)
+
         val was = pilot.mode
-        if (was != Pilot.Mode.IDLE && was != Pilot.Mode.COUNTDOWN) {
-            val problem = if (!Board.autoAnswers) "Плата не відповідає автопілоту. Чи прошита нова прошивка?" else Board.autoProblem()
-            if (problem != null) {
-                pilot.stop("Стоп. $problem")
-                say(pilot.message)
-            }
+        val problem = when {
+            !pilot.active || was == Pilot.Mode.COUNTDOWN -> null
+            !Board.autoAnswers -> "Плата не відповідає автопілоту. Чи прошита нова прошивка?"
+            else -> Board.autoProblem()
         }
-        val order = pilot.step(now)
-        Board.drive(order)
+        val order = driver.tick(now, running && Board.online, Board.motors, problem)
+        if (order == null) Board.release() else Board.drive(order)
+        if (order != null && pilot.active && was != Pilot.Mode.COUNTDOWN) {
+            trip.add(now, pilot, tracker.position, tracker.heading, order, obstacle)
+        }
         if (pilot.mode == Pilot.Mode.COUNTDOWN) {
             val left = pilot.secondsToStart(now)
             if (left != beeped) {
                 beeped = left
-                beep(ToneGenerator.TONE_PROP_BEEP)
+                beeper.countdown()
             }
-        } else if (was == Pilot.Mode.COUNTDOWN) {
-            beep(ToneGenerator.TONE_PROP_BEEP2)
+        } else if (was == Pilot.Mode.COUNTDOWN && pilot.active) {
+            beeper.go()
         }
-        if (was != Pilot.Mode.IDLE && !pilot.active) {          // щойно закінчили
+        if (was != Pilot.Mode.IDLE && !pilot.active && pilot.message.isNotEmpty()) {       // щойно закінчили самі
             say(pilot.message)
-            beep(if (pilot.arrived) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK)
-            store.savePilot(pilot)
+            if (pilot.arrived) beeper.done() else beeper.failed()
+            voice.say(if (pilot.arrived && pilot.message == "На місці") "Приїхав." else pilot.message.removePrefix("Стоп: ").removePrefix("Стоп. "))
+            finishTrip(pilot.message)
         }
     }
 
-    private fun beep(tone: Int) {
-        try {
-            beeper.startTone(tone, 200)
-        } catch (_: RuntimeException) {
-            // без звуку їхати можна
-        }
-    }
-
-    private fun driveText(now: Long): String? = when (pilot.mode) {
-        Pilot.Mode.IDLE -> null
-        Pilot.Mode.COUNTDOWN -> "Рушаю через ${pilot.secondsToStart(now)}. Дотик до екрана - стоп"
-        Pilot.Mode.DRIVE -> String.format(Locale.US, "Їду, %.1f км/год. Дотик до екрана - стоп", abs(Board.speedKmh))
+    private fun driveText(now: Long): String? = when {
+        !pilot.active -> null
+        pilot.mode == Pilot.Mode.COUNTDOWN -> "Рушаю через ${pilot.secondsToStart(now)}. Дотик до екрана - стоп"
+        pilot.blocked -> "Чекаю: попереду перешкода. Дотик до екрана - стоп"
+        pilot.mode == Pilot.Mode.LOOP -> String.format(Locale.US, "Периметр, коло %d, %.1f км/год. Дотик - стоп", pilot.lapsDone + 1, abs(Board.speedKmh))
+        pilot.learned -> String.format(Locale.US, "Їду, %.1f км/год. Дотик до екрана - стоп", abs(Board.speedKmh))
         else -> "Вивчаю рух. Дотик до екрана - стоп"
     }
 
     /** Поки робот їде сам, дотик будь-куди - це стоп, і більше нічого. */
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        pace.wake(SystemClock.elapsedRealtime())
         if (event.actionMasked == MotionEvent.ACTION_DOWN && pilot.active) {
             stopDriving("Зупинено дотиком")
             return true
@@ -383,7 +622,19 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         return super.dispatchTouchEvent(event)
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlay.post {                                        // коли екран уже повернувся
+            placeMap()
+            showParkLines()
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && !pilot.active && overlay.edit != Edit.NONE) {
+            closeEditor()                                     // «назад» спершу закриває редагування
+            return true
+        }
         if (pilot.active && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             stopDriving("Зупинено кнопкою")
             return true
@@ -391,11 +642,1041 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         return super.onKeyDown(keyCode, event)
     }
 
+    // ==================== Частота кадрів ====================
+
+    /** Просить черговий кадр; повертає, через скільки мілісекунд спитати знову. */
+    private fun nextFrame(): Long {
+        val now = SystemClock.elapsedRealtime()
+        if (scanning || overlay.edit != Edit.NONE) pace.wake(now)
+        val state = pace.state(now, pilot.active)
+        parked = state == Pace.State.PARK
+        frameMs = pace.frameMs(state)
+        if (!running) return 100
+        if (now - drawnMs >= frameMs - 3) {
+            drawnMs = now
+            posedMs = now
+            surface.requestRender()
+        } else if (now - posedMs >= pace.poseMs(state) - 3) {
+            posedMs = now
+            surface.queueEvent { if (glReady) look(false) }   // картинка та сама, а місце вже нове
+        }
+        // прокидаємось часто, щоб дотик чи старт не чекали цілу секунду
+        return (minOf(drawnMs + frameMs, posedMs + pace.poseMs(state)) - now).coerceIn(5L, 33L)
+    }
+
+    private fun askFrames() {
+        val box = panel()
+        slider(box, "🏎️ Під час їзди, кадрів за секунду", 1, 30, pace.driveFps, "") {
+            pace.driveFps = it
+            parkPrefs.edit().putInt("driveFps", it).apply()
+        }
+        slider(box, "🅿️ На стоянці, кадрів за хвилину", 60, 200, pace.parkPerMinute, "") {
+            pace.parkPerMinute = it
+            parkPrefs.edit().putInt("parkFrames", it).apply()
+        }
+        box.addView(small("Менше кадрів - холодніший телефон і довша батарея.\n\nНа їзду це не впливає: своє місце робот рахує щонайменше 14 разів на секунду, навіть коли відео показує 1 кадр.\n\nСтоянка починається, коли 10 секунд ніхто не їде, не рухає телефон і не торкається екрана. Торкнись - і відео знову плавне."))
+        AlertDialog.Builder(this).setTitle("🎞️ Частота кадрів").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Готово", null).show()
+    }
+
+    // ==================== Звукові коди ====================
+
+    private fun watchAlarms(now: Long) {
+        val before = alarms.current
+        val code = alarms.tick(
+            now, System.currentTimeMillis(),
+            Alarms.State(Board.online, Board.motors, lens != null || now - trackedMs < maxOf(400, frameMs * 2), pilot.blocked, Board.leanDeg)
+        )
+        if (code != null) {
+            beeper.code(code.beeps)
+            if (code != before) voice.say("Увага: ${code.text}.")
+        }
+        confirm.visibility = if (alarms.needsConfirm) View.VISIBLE else View.GONE
+    }
+
+    private fun showLog() {
+        val format = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val text = if (alarms.log.isEmpty()) "Попереджень не було."
+        else alarms.log.joinToString("\n") { "${format.format(Date(it.ms))}  ${it.code.beeps} пік: ${it.code.text}" }
+        AlertDialog.Builder(this).setTitle("Звукові попередження")
+            .setMessage(
+                "$text\n\nЩо означають сигнали:\n2 - сильний нахил або перешкода\n3 - загубив місце\n4 - зник зв'язок із платою\n5 - мотори вимкнулись самі\n\n4 і 5 звучать, доки не торкнешся «Зрозумів»."
+            )
+            .setPositiveButton("Добре", null)
+            .setNeutralButton("Послухати") { _, _ ->
+                for (i in 2..5) ticker.postDelayed({ beeper.code(i) }, (i - 2) * 2200L)
+            }.show()
+    }
+
+    // ==================== Парктронік ====================
+
+    private fun parkKey() = (if (lens == null) "main" else "wide") +
+        if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) "_land" else "_port"
+
+    private fun loadPark() {
+        parkOn = parkPrefs.getBoolean("on", false)
+        parkBrake = parkPrefs.getBoolean("brake", true)
+        overlay.symmetric = parkPrefs.getBoolean("symmetric", true)
+        overlay.redCm = parkPrefs.getInt("red", 40)
+        overlay.yellowCm = parkPrefs.getInt("yellow", 100)
+        rule.redM = overlay.redCm / 100.0
+        rule.yellowM = overlay.yellowCm / 100.0
+        obstacles.halfWidth = parkPrefs.getInt("width", 60) / 200.0
+        showParkLines()
+    }
+
+    private fun showParkLines() {
+        val saved = parkPrefs.getString("spots_" + parkKey(), null)?.split(";")?.mapNotNull { it.toFloatOrNull() }
+        overlay.park = if (!parkOn) null else if (saved != null && saved.size == 9) ParkLines(
+            Spot(saved[0], saved[1]), Spot(saved[2], saved[3]), Spot(saved[4], saved[5]), Spot(saved[6], saved[7]),
+            saved[8].toDouble().takeIf { it > -9 }
+        ) else ParkLines.typical(overlay.lowest)
+        overlay.invalidate()
+    }
+
+    private fun savePark() {
+        val p = overlay.park ?: return
+        val all = p.spots.flatMap { listOf(it.x, it.y) } + (p.pitch ?: -10.0).toFloat()
+        parkPrefs.edit().putString("spots_" + parkKey(), all.joinToString(";")).apply()
+    }
+
+    private fun setPark(on: Boolean) {
+        parkOn = on
+        parkPrefs.edit().putBoolean("on", on).apply()
+        obstacle = null
+        obstacles.reset()
+        showParkLines()
+        showToggles()
+    }
+
+    private fun watchPark(now: Long) {
+        val seenNow = if (parkOn && lens == null && now - obstacleMs < 1500) obstacle else null
+        val k = rule.clearance(seenNow)
+        overlay.zone = if (!parkOn || seenNow == null) 0 else if (k == 0.0) 2 else if (k < 1) 1 else 0
+        pilot.clearance = if (parkOn && parkBrake) k else 1.0
+        // низький писк, як у машині: що ближче, то частіше; на місці мовчимо
+        if (overlay.zone > 0 && pilot.active && pilot.mode != Pilot.Mode.COUNTDOWN && seenNow != null && !pilot.blocked) {
+            val every = (200 + 600 * (seenNow / rule.yellowM)).toLong()
+            if (now - parkBeepMs > every) {
+                parkBeepMs = now
+                beeper.park()
+            }
+        }
+    }
+
+    private fun showPark() {
+        if (overlay.edit == Edit.PARK) {
+            closeEditor()
+            return
+        }
+        val box = panel()
+        box.addView(check("Показувати смужки", parkOn) { setPark(it) })
+        box.addView(check("Зупинятись перед перешкодою", parkBrake) {
+            parkBrake = it
+            parkPrefs.edit().putBoolean("brake", it).apply()
+        })
+        box.addView(check("Симетрично: тягну один бік, другий повторює", overlay.symmetric) {
+            overlay.symmetric = it
+            parkPrefs.edit().putBoolean("symmetric", it).apply()
+        })
+        val red = number(box, "Червона смужка, см: тут робот зупиниться", overlay.redCm)
+        val yellow = number(box, "Жовта смужка, см: звідси їде повільніше", overlay.yellowCm)
+        val width = number(box, "Ширина робота із запасом, см", (obstacles.halfWidth * 200).toInt())
+        box.addView(small(
+            if (lens != null) "Перешкоди шукає лише стандартна камера. Тут смужки - просто розмітка."
+            else if (hasDepth) "Перешкоди шукає камера. Вона може не побачити голу стіну, скло й темне, тож це підказка, а не захист."
+            else "Цей телефон не міряє відстань камерою, тож смужки - лише розмітка для ока."
+        ))
+        fun keep(): Boolean {
+            val r = red.text.toString().toIntOrNull()
+            val y = yellow.text.toString().toIntOrNull()
+            val w = width.text.toString().toIntOrNull()
+            if (r == null || y == null || w == null || r !in 20..200 || y !in r + 10..300 || w !in 30..120) {
+                toast("Червона 20-200 см, жовта далі за червону хоча б на 10 см, ширина 30-120 см")
+                return false
+            }
+            parkPrefs.edit().putInt("red", r).putInt("yellow", y).putInt("width", w).apply()
+            loadPark()
+            return true
+        }
+        AlertDialog.Builder(this).setTitle("🚧 Парктронік").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Зберегти") { _, _ -> keep() }
+            .setNeutralButton("Тягнути точки") { _, _ -> if (keep()) editPark() }
+            .setNegativeButton("Закрити", null).show()
+    }
+
+    private fun editPark() {
+        if (scanning) {
+            toast("Спершу закінчи сканування: ✅")
+            return
+        }
+        orbit = null
+        setPark(true)
+        overlay.edit = Edit.PARK
+        editBar.removeAllViews()
+        add(editBar, icon("🪄", "Поставити самі") { autoPark() })
+        add(editBar, icon("↩️", "Типові") {
+            overlay.park = ParkLines.typical(overlay.lowest)
+            savePark()
+            overlay.invalidate()
+        })
+        add(editBar, icon("✅", "Готово", ON) { closeEditor() })
+        showBar(true)
+        say("Тягни 4 кружки: нижні - на ${overlay.redCm} см, верхні - на ${overlay.yellowCm} см від робота")
+        showToggles()
+    }
+
+    /** Ставить точки за розрахунком: де на підлозі 40 і 100 см та ширина робота. */
+    private fun autoPark() {
+        val spots = overlay.floorSpots(obstacles.halfWidth, rule.redM, rule.yellowM)
+        if (spots == null) {
+            toast("Ще не бачу підлоги. Повільно поводи камерою по підлозі")
+            return
+        }
+        overlay.park = spots
+        savePark()
+        overlay.invalidate()
+    }
+
+    // ==================== Периметр ====================
+
+    private fun lapsText() = if (laps == 0) "без зупинки" else "$laps"
+
+    private fun refreshRoute() {
+        val r = if (tracker.loop.size >= 3 && !Loop.crosses(tracker.loop)) Loop.of(tracker.loop, clockwise) else null
+        overlay.route = r
+        map.route = r
+        overlay.invalidate()
+        map.invalidate()
+    }
+
+    private fun loopChanged() {
+        store.save(tracker)
+        refreshRoute()
+        val n = tracker.loop.size
+        say(
+            when {
+                n < 3 -> "Кутів: $n. Треба щонайменше 3"
+                Loop.crosses(tracker.loop) -> "Лінія перетинає сама себе. Прибери зайвий кут"
+                else -> String.format(Locale.US, "Периметр %.1f м, кутів: %d", overlay.route?.length ?: 0.0, n)
+            }
+        )
+    }
+
+    private fun toggleLoopEditor() {
+        if (overlay.edit == Edit.LOOP) {
+            closeEditor()
+            return
+        }
+        if (lens != null) {
+            toast("Периметр малюється зі стандартною камерою. Перемкни 📷")
+            return
+        }
+        if (scanning) {
+            toast("Спершу закінчи сканування: ✅")
+            return
+        }
+        if (!ready()) return
+        overlay.edit = Edit.LOOP
+        map.editing = true
+        showLoopBar()
+        say(
+            if (tracker.floorY == null) "Повільно поводи камерою по підлозі, щоб я її побачив"
+            else "Торкайся підлоги на відео - ставиш кути. Або веди пальцем лінію"
+        )
+        showToggles()
+    }
+
+    private fun showLoopBar() {
+        editBar.removeAllViews()
+        add(editBar, icon("📌", "Кут тут") {
+            tracker.loop += tracker.position.let { Vec(it.x, tracker.floorY ?: it.y, it.z) }
+            loopChanged()
+        })
+        add(editBar, icon("↩️", "Прибрати") {
+            if (tracker.loop.isNotEmpty()) tracker.loop.removeAt(tracker.loop.size - 1)
+            loopChanged()
+        })
+        add(editBar, icon("🗑️", "Стерти") {
+            tracker.loop.clear()
+            loopChanged()
+        })
+        add(editBar, icon("🔍", "На карті") {
+            mapBig = !mapBig
+            placeMap()
+        })
+        add(editBar, icon(if (clockwise) "↻" else "↺", if (clockwise) "За годин." else "Проти год.", PICKED) {
+            clockwise = !clockwise
+            parkPrefs.edit().putBoolean("clockwise", clockwise).apply()
+            refreshRoute()
+            showLoopBar()
+        })
+        add(editBar, icon("🔁", "Кіл: ${if (laps == 0) "∞" else "$laps"}", PICKED) {
+            val all = listOf(1, 2, 3, 5, 10, 0)
+            choose("Скільки кіл?", all.map { if (it == 0) "Без зупинки" else "$it" }) {
+                laps = all[it]
+                parkPrefs.edit().putInt("laps", laps).apply()
+                showLoopBar()
+            }
+        })
+        add(editBar, icon("▶️", "Поїхали", ON) { if (ready()) driveLoop(clockwise, laps) })
+        add(editBar, icon("✅", "Готово") { closeEditor() })
+        showBar(true)
+    }
+
+    private fun onFloorTouched(touched: List<Vec>) {
+        if (touched.isEmpty()) {
+            toast(if (tracker.floorY == null) "Ще не бачу підлоги. Повільно поводи камерою по підлозі" else "Тут не підлога або надто далеко")
+            return
+        }
+        val length = touched.zipWithNext { a, b -> a.floorDistance(b) }.sum()
+        if (length < 0.25) tracker.loop += touched.last()    // торкнулись - один кут
+        else tracker.loop += Loop.simplify(touched)          // провели пальцем - ціла лінія
+        loopChanged()
+    }
+
+    /** Кнопки редагування стають на місце звичайних, щоб відео не зменшувалось. */
+    private fun showBar(edit: Boolean) {
+        editBar.visibility = if (edit) View.VISIBLE else View.GONE
+        mainBar.visibility = if (edit) View.GONE else View.VISIBLE
+    }
+
+    private fun closeEditor() {
+        if (scanning) return                                 // сканування закінчує лише своя кнопка
+        overlay.edit = Edit.NONE
+        orbit = null
+        map.editing = false
+        showBar(false)
+        if (mapBig) {
+            mapBig = false
+            placeMap()
+        }
+        showToggles()
+    }
+
+    // ==================== 3D-сітка кімнати ====================
+
+    private fun loadGrid() {
+        val file = store.grid
+        worker.execute {
+            scan.clear()
+            try {
+                if (file.isFile) scan.read(file.inputStream())
+            } catch (_: IOException) {
+                // нема сітки - нічого й показувати
+            }
+            publishMesh()
+        }
+    }
+
+    /** Лише з потоку worker. */
+    private fun publishMesh() {
+        val cells = scan.solid()
+        mesh = if (scan.empty) null else scan.mesh(cells)
+        val (flat, wall, round) = scan.summary(cells)
+        val s = String.format(Locale.US, "горизонтальне %.0f м², вертикальне %.0f м², кругле %.1f м²", flat, wall, round)
+        runOnUiThread { scanText = s }
+    }
+
+    private fun showGrid() {
+        if (scanning) {
+            finishScan()
+            return
+        }
+        if (orbit != null) {
+            closeEditor()
+            return
+        }
+        val box = panel()
+        var window: AlertDialog? = null
+        fun button(title: String, action: () -> Unit) = box.addView(MaterialButton(this).apply {
+            text = title
+            isAllCaps = false
+            setOnClickListener {
+                window?.dismiss()
+                action()
+            }
+        })
+        if (gridLoose && mesh != null) box.addView(small("⚠️ Міток на карті нема, тому на відео сітка стати не може. Дивись її як 3D-кімнату."))
+        box.addView(small(if (mesh == null) "Сітки ще нема. Обійди кімнату з телефоном у руках, і вона намалюється." else "Є: $scanText"))
+        for ((kind, title) in listOf(
+            Scan.Kind.FLAT to "горизонтальне: підлога, стіл", Scan.Kind.WALL to "вертикальне: стіни, двері, шафи", Scan.Kind.ROUND to "кругле: вази, стовпи"
+        )) box.addView(small("■ $title").apply { setTextColor(GridPicture.COLORS.getValue(kind)) })
+        box.addView(check("Накласти сітку на відео", gridOnVideo) {
+            gridOnVideo = it
+            parkPrefs.edit().putBoolean("grid", it).apply()
+            showToggles()
+        })
+        slider(box, "Видимість сітки", 10, 100, (gridAlpha * 100).toInt()) {
+            gridAlpha = it / 100f
+            parkPrefs.edit().putInt("gridAlpha", it).apply()
+        }
+        button(if (mesh == null) "⏺ Сканувати кімнату" else "⏺ Досканувати ще") { startScan() }
+        if (mesh != null) {
+            button("🧊 Показати 3D-кімнату") { openRoom3d() }
+            button("🗑️ Стерти сітку") {
+                AlertDialog.Builder(this).setTitle("Стерти сітку?").setMessage("Доведеться сканувати заново. Точки й мітки лишаться.")
+                    .setPositiveButton("Стерти") { _, _ ->
+                        store.grid.delete()
+                        store.touch()
+                        loadGrid()
+                    }.setNegativeButton("Ні", null).show()
+            }
+        }
+        window = AlertDialog.Builder(this).setTitle("🕸️ Сітка кімнати").setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Закрити", null).show()
+    }
+
+    private fun startScan() {
+        if (lens != null) {
+            toast("Сканує лише стандартна камера. Перемкни 📷")
+            return
+        }
+        if (!ready()) return
+        val go = {
+            closeEditor()
+            looseBefore = gridLoose
+            if (gridLoose) {
+                gridLoose = false
+                worker.execute { scan.clear() }
+                mesh = null
+            }
+            scanning = true
+            scanEye = null
+            setPlanes(Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL)
+            editBar.removeAllViews()
+            add(editBar, icon("✅", "Закінчити", ON) { finishScan() })
+            add(editBar, icon("👁️", "Прозорість") {
+                gridAlpha = if (gridAlpha > 0.8f) 0.3f else gridAlpha + 0.3f
+            })
+            add(editBar, icon("✖️", "Скасувати") { cancelScan() })
+            showBar(true)
+            showToggles()
+        }
+        if (tracker.markers.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("На карті ще нема міток")
+                .setMessage("Без мітки сітка працюватиме, доки відкритий цей екран. Наступного разу вона не стане на своє місце. Краще спершу покажи камері хоч одну мітку." + if (gridLoose && mesh != null) "\n\nСтара сітка заміниться новою." else "")
+                .setPositiveButton("Сканувати все одно") { _, _ -> go() }.setNegativeButton("Покажу мітку", null).show()
+        } else go()
+    }
+
+    private fun setPlanes(mode: Config.PlaneFindingMode) {
+        surface.queueEvent {                                  // у потоці, де працює сесія
+            try {
+                session?.let { s -> s.configure(s.config.apply { setPlaneFindingMode(mode) }) }
+            } catch (_: Exception) {
+                // лишиться попередній режим: сітка буде бідніша, але їзді це не шкодить
+            }
+        }
+    }
+
+    private fun endScanMode() {
+        scanning = false
+        setPlanes(Config.PlaneFindingMode.HORIZONTAL)
+        closeEditor()
+    }
+
+    private fun finishScan() {
+        endScanMode()
+        val file = store.grid
+        worker.execute {
+            try {
+                file.outputStream().use { scan.write(it) }
+            } catch (_: IOException) {
+                runOnUiThread { toast("Сітку не вдалось зберегти") }
+            }
+            publishMesh()
+        }
+        store.touch()
+        toast("Сітку записано. Щоб вона була у файлі, онови карту: 🗺️")
+    }
+
+    private fun cancelScan() {
+        endScanMode()
+        gridLoose = looseBefore
+        loadGrid()                                            // повертаємо те, що було до сканування
+    }
+
+    private fun openRoom3d() {
+        closeEditor()
+        overlay.edit = Edit.ROOM
+        // щоб кімната влізла по ширині екрана
+        val narrow = minOf(1.0, viewWidth.toDouble() / viewHeight)
+        orbit = Orbit(0.6, 0.8, (mesh?.radius ?: 3.0) / narrow * 1.8)
+        editBar.removeAllViews()
+        add(editBar, icon("➖", "Далі") { moveOrbit(0.0, 0.0, 1.25) })
+        add(editBar, icon("➕", "Ближче") { moveOrbit(0.0, 0.0, 0.8) })
+        add(editBar, icon("⬇️", "Зверху") { orbit = orbit?.let { Orbit(it.turn, 1.5, it.far) } })
+        add(editBar, icon("🎥", "Відео", ON) { closeEditor() })
+        showBar(true)
+        showToggles()
+    }
+
+    private fun moveOrbit(turn: Double, lift: Double, zoom: Double) {
+        val o = orbit ?: return
+        orbit = Orbit(o.turn + turn, (o.lift + lift).coerceIn(-0.2, 1.5), (o.far * zoom).coerceIn(1.0, 40.0))
+    }
+
+    // ==================== Фото точок ====================
+
+    /** Просить наступний кадр камери; done викликається в головному потоці. */
+    private fun takePhoto(done: (Bitmap) -> Unit) {
+        photoWanted = done
+    }
+
+    private fun keepPhoto(p: MapPoint, b: Bitmap) {
+        val name = MapStore.safe(p.name).ifEmpty { "tochka" } + "_" + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date()) + ".jpg"
+        // старе фото не чіпаємо: на нього може посилатися збережений файл карти
+        worker.execute {
+            try {
+                store.writeFile(name) { b.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+                runOnUiThread {
+                    p.photo = name
+                    store.save(tracker)
+                }
+            } catch (_: IOException) {
+                runOnUiThread { toast("Фото точки не вдалось зберегти") }
+            }
+        }
+    }
+
+    private fun pictureView(b: Bitmap) = ImageView(this).apply {
+        setImageBitmap(b)
+        adjustViewBounds = true
+        setPadding(0, dp(4), 0, dp(4))
+    }
+
+    private fun showPhoto(p: MapPoint) {
+        val file = store.find(p.photo)
+        val saved = file?.let { BitmapFactory.decodeFile(it.path) }
+        if (saved == null) {
+            toast("Фото цієї точки ще нема. Стань на неї і вибери «Зняти фото»")
+            return
+        }
+        val box = panel()
+        // де ця точка на карті
+        box.addView(RoomMapView(this).apply {
+            route = this@RoomActivity.overlay.route
+            show(tracker, p)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(180)))
+        box.addView(pictureView(saved))
+        AlertDialog.Builder(this).setTitle("📍 ${p.name}").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Звірити з тим, що видно") { _, _ -> comparePhoto(p, saved) }
+            .setNegativeButton("Закрити", null).show()
+    }
+
+    private fun comparePhoto(p: MapPoint, saved: Bitmap) {
+        if (!running) {
+            toast("Потрібна стандартна камера")
+            return
+        }
+        takePhoto { now ->
+            worker.execute {
+                val m = try {
+                    Photos.compare(saved, now)
+                } catch (_: Exception) {
+                    null
+                }
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    val box = panel()
+                    val near = if (tracker.located) String.format(Locale.US, "За картою до точки %.1f м.", tracker.position.floorDistance(p.pos)) else ""
+                    box.addView(small(
+                        when (m?.same) {
+                            2 -> "✅ Те саме місце: збіглось ${m.points} деталей. $near"
+                            1 -> "🤔 Схоже, але не певен: збіглось ${m.points} деталей. $near"
+                            0 -> "❌ Не схоже. Стань на точку і дивись у той самий бік. $near"
+                            else -> "Порівняти не вдалось."
+                        }
+                    ).apply { textSize = 16f })
+                    box.addView(small("Було:"))
+                    box.addView(pictureView(saved))
+                    box.addView(small("Зараз:"))
+                    box.addView(pictureView(now))
+                    AlertDialog.Builder(this).setTitle("Звірка: ${p.name}").setView(ScrollView(this).apply { addView(box) })
+                        .setPositiveButton("Добре", null).show()
+                }
+            }
+        }
+    }
+
+    // ==================== Вибір камери ====================
+
+    private fun chooseCamera() {
+        val all = try {
+            wide.lenses()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val main = all.firstOrNull { it.main }
+        val others = all.filter { !it.main }
+        val names = listOf("📷 Стандартна" + (main?.let { " (${it.degrees}°)" } ?: "") + ": карта і їзда") + others.map {
+            (if (main == null || it.degrees >= main.degrees) "🌐 Ширококутна" else "🔭 Телефото") + " (${it.degrees}°): лише дивитись"
+        }
+        if (others.isEmpty()) toast("Телефон показує застосункам лише стандартну камеру")
+        choose("Камера", names) { i -> useLens(others.getOrNull(i - 1)) }
+    }
+
+    private fun useLens(l: WideCamera.Lens?) {
+        if (l == lens) return
+        if (scanning) finishScan()
+        closeEditor()
+        if (l != null) {
+            driver.release()
+            Board.release()
+            stopAr()
+            lens = l
+            surface.visibility = View.GONE
+            wideView.visibility = View.VISIBLE
+            wide.open(l)
+            overlay.show(tracker, null, emptyList(), null)
+            map.visibility = View.GONE
+            guide.visibility = View.GONE
+            status.text = "Ширококутна камера: лише перегляд. Щоб їхати, перемкни на стандартну"
+        } else {
+            lens = null
+            wide.close()
+            wideView.visibility = View.GONE
+            surface.visibility = View.VISIBLE
+            map.visibility = View.VISIBLE
+            // телефон звільняє камеру не миттєво
+            ticker.postDelayed({ if (!isFinishing && lens == null && !running) startAr() }, 400)
+        }
+        showParkLines()
+        showToggles()
+    }
+
+    // ==================== Карти ====================
+
+    private fun openMaps() {
+        val old = Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q
+        val p = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (old && ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) askStorage.launch(p)
+        else showMaps()
+    }
+
+    private fun showMaps() {
+        val names = store.names()
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        if (store.name.isNotEmpty()) items += "💾 Оновити файл «${store.name}»" to { writeMap(store.name) }
+        items += "➕ Зберегти як новий файл" to { askMapName("") { writeMap(it) } }
+        items += "📄 Почати порожню карту" to {
+            askChanges("Почати порожню?") {
+                store.openEmpty(tracker)
+                mapOpened("Карта порожня")
+            }
+        }
+        items += "📂 Відкрити файл з іншого місця" to { pickMap.launch(arrayOf("*/*")) }
+        for (n in names) items += "🗺️ $n" + (if (n == store.name) "  ← відкрита" else "") to { showMap(n) }
+        val now = if (store.name.isEmpty()) "ще не у файлі" else "«${store.name}»" + if (store.changed) ", є незбережені зміни" else ""
+        choose("Карта: $now", items.map { it.first }) { items[it].second() }
+    }
+
+    private fun showMap(n: String) {
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        items += "📂 Відкрити" to {
+            askChanges("Відкрити «$n»?") {
+                val text = try {
+                    store.fileOf(n)?.readText()
+                } catch (_: IOException) {
+                    null
+                }
+                openMap(n, text)
+            }
+        }
+        items += "💾 Оновити: записати сюди теперішню карту" to {
+            AlertDialog.Builder(this).setTitle("Оновити «$n»?").setMessage("Старий вміст файлу заміниться теперішньою картою.")
+                .setPositiveButton("Оновити") { _, _ -> writeMap(n) }.setNegativeButton("Ні", null).show()
+        }
+        items += "✏️ Перейменувати" to {
+            askMapName(n) { to -> toast(if (store.rename(n, to)) "Перейменовано" else "Не вийшло: така назва вже є") }
+        }
+        items += "📤 Поділитися" to { store.fileOf(n)?.let { share(it) } }
+        items += "🗑️ Видалити" to {
+            AlertDialog.Builder(this).setTitle("Видалити «$n»?").setMessage("Файл зникне назавжди.")
+                .setPositiveButton("Видалити") { _, _ -> toast(if (store.delete(n)) "Видалено" else "Не вдалось видалити") }
+                .setNegativeButton("Ні", null).show()
+        }
+        choose("🗺️ $n", items.map { it.first }) { items[it].second() }
+    }
+
+    private fun askMapName(start: String, done: (String) -> Unit) = askText("Назва карти", start) {
+        val s = MapStore.safe(it)
+        if (s.isEmpty()) toast("Назва: літери, цифри, пробіл") else done(s)
+    }
+
+    private fun askChanges(title: String, done: () -> Unit) {
+        val empty = tracker.markers.isEmpty() && tracker.points.isEmpty() && tracker.loop.isEmpty()
+        if (!store.changed || empty) return done()
+        AlertDialog.Builder(this).setTitle(title)
+            .setMessage("Теперішня карта має зміни, яких нема у файлі. Вони пропадуть.")
+            .setPositiveButton("Так") { _, _ -> done() }.setNegativeButton("Ні, спершу збережу", null).show()
+    }
+
+    private fun writeMap(n: String) {
+        try {
+            val f = store.write(n, tracker)
+            toast("Записано: ${store.place(f)}/${f.name}")
+        } catch (e: IOException) {
+            toast(e.message ?: "Не вдалось записати")
+        }
+    }
+
+    private fun openMap(n: String, text: String?) {
+        if (text == null || !store.open(n, text, tracker)) {
+            toast("Файл не читається або це не карта")
+            return
+        }
+        mapOpened(if (tracker.markers.isEmpty()) "У цій карті нема міток, тому точки прив'язати нема до чого" else "Карта «$n». Покажи камері будь-яку мітку з неї")
+    }
+
+    private fun mapOpened(message: String) {
+        markerSide = store.markerMm / 1000.0
+        tracker.startSession()
+        seen.clear()
+        target = null
+        lastTask = null
+        refreshRoute()
+        refreshWords()
+        loadGrid()
+        gridLoose = tracker.markers.isEmpty()
+        showToggles()
+        toast(message)
+    }
+
+    private fun importMap(uri: Uri) {
+        try {
+            val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            val n = MapStore.safe((uri.lastPathSegment ?: "").substringAfterLast('/').substringAfterLast(':').removeSuffix(".json"))
+            askChanges("Відкрити файл?") { openMap(n.ifEmpty { "Карта" }, text) }
+        } catch (_: Exception) {
+            toast("Файл не читається")
+        }
+    }
+
+    private fun share(f: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }, f.name))
+        } catch (_: Exception) {
+            toast("Не вдалось поділитися. Файл лежить тут: ${store.place(f)}")
+        }
+    }
+
+    // ==================== Голос ====================
+
+    private fun refreshWords() = voice.setPhrases(Commands.grammar(voice.names, voice.needName, tracker.points.map { it.name }))
+
+    private fun listenNow() {
+        refreshWords()
+        voice.startListening()?.let { toast(it) }
+        showToggles()
+    }
+
+    private fun setListening(on: Boolean) {
+        voice.listen = on
+        if (!on) {
+            voice.stopListening()
+            showToggles()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!granted) askMicrophone.launch(Manifest.permission.RECORD_AUDIO) else listenNow()
+    }
+
+    private fun showVoice() {
+        val box = panel()
+        val heard = small(if (!voice.hasModel) "Щоб робот розумів слова без інтернету, один раз завантаж модель мови." else if (voice.listening) "Слухаю. Скажи: «${voice.name}, привіт»" else "Не слухаю")
+        heardLabel = heard
+        box.addView(heard)
+        box.addView(check("🎤 Слухати команди", voice.listen) { setListening(it) })
+        box.addView(check("🔊 Відповідати голосом", voice.answer) { voice.answer = it })
+        box.addView(check("Слухати без імені (частіше помиляється)", !voice.needName) {
+            voice.needName = !it
+            refreshWords()
+        })
+        box.addView(check("🔒 Замок: лише «Стоп»", voice.locked) {
+            voice.locked = it
+            showToggles()
+        })
+        val name = text(box, "Ім'я робота, одне слово", voice.name)
+        val alias = text(box, "Ще як чується ім'я, через кому (можна порожньо)", voice.alias)
+        slider(box, "Швидкість мови", 50, 200, voice.rate) { voice.rate = it }
+        slider(box, "Висота голосу", 50, 200, voice.pitch) { voice.pitch = it }
+        slider(box, "Гучність голосу", 10, 100, voice.volume) { voice.volume = it }
+        fun button(title: String, action: () -> Unit) = box.addView(MaterialButton(this).apply {
+            text = title
+            isAllCaps = false
+            setOnClickListener { action() }
+        })
+        button("🔊 Перевірити голос") {
+            if (!voice.answer) toast("Увімкни «Відповідати голосом»")
+            voice.openMouth()
+            voice.say("Привіт. Я ${name.text}. Чую тебе добре.")
+            ticker.postDelayed({ if (!voice.hasUkrainian) askUkrainianVoice() }, 1500)
+        }
+        button("📋 Список команд") { showCommands() }
+        button(if (voice.hasModel) "⬇️ Завантажити модель заново" else "⬇️ Завантажити модель мови") {
+            choose("Яку модель?", voice.kinds.map { it.title }) { voice.download(voice.kinds[it]) }
+        }
+        AlertDialog.Builder(this).setTitle("🎤 Голос").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Готово", null)
+            .setOnDismissListener {
+                heardLabel = null
+                val n = Commands.clean(name.text.toString())
+                if (n.isEmpty() || n.contains(' ')) toast("Ім'я має бути одним словом українською") else voice.name = name.text.toString().trim()
+                voice.alias = alias.text.toString().trim()
+                refreshWords()
+            }.show()
+    }
+
+    private fun askUkrainianVoice() {
+        AlertDialog.Builder(this).setTitle("Нема українського голосу")
+            .setMessage("Постав «Синтез мовлення Google» і завантаж у ньому українську. Після цього поверни робота на цей екран.")
+            .setPositiveButton("Налаштування мовлення") { _, _ ->
+                try {
+                    startActivity(Intent("com.android.settings.TTS_SETTINGS"))
+                } catch (_: Exception) {
+                    toast("Налаштування телефона → Мова → Синтез мовлення")
+                }
+            }.setNegativeButton("Пізніше", null).show()
+    }
+
+    private fun showCommands() {
+        val text = Commands.TABLE.groupBy { it.group }.entries.joinToString("\n\n") { (g, rows) ->
+            g.uppercase() + "\n" + rows.joinToString("\n") { "• " + it.say.replace("Робот", voice.name) }
+        }
+        AlertDialog.Builder(this).setTitle("Голосові команди").setMessage(text).setPositiveButton("Добре", null).show()
+    }
+
+    private fun onVoiceStop() {
+        question = null
+        endNaming()
+        stopDriving("Зупинено голосом")
+        voice.say("Стою.")
+    }
+
+    private fun endNaming() {
+        naming = false
+        voice.freeSpeech = false
+    }
+
+    private fun answer(s: String) {
+        say("🔊 $s")
+        voice.say(s)
+    }
+
+    private fun onHeard(said: String) {
+        heardLabel?.text = "Чую: $said"
+        val now = SystemClock.elapsedRealtime()
+        pace.wake(now)
+        if (naming) {
+            val timely = now < namingUntil
+            endNaming()
+            if (timely) {
+                nameByVoice(said)
+                return
+            }
+        }
+        val h = Commands.parse(said, voice.names, voice.needName, tracker.points.map { it.name }) ?: return
+        if (voice.locked && h.ask != Ask.UNLOCK) return        // СТОП сюди не потрапляє, він окремо
+        val q = question.takeIf { now < questionUntil }
+        question = null
+        if (h.ask == Ask.YES) {
+            q?.invoke()
+            return
+        }
+        if (h.ask == Ask.NO) {
+            if (q != null) answer("Добре, не буду.")
+            return
+        }
+        beeper.heard()
+        say("🎤 $said")
+        obey(h)
+    }
+
+    private fun nameByVoice(said: String) {
+        val name = Commands.clean(said).split(" ").filterNot { it in voice.names }.take(2).joinToString(" ").replaceFirstChar { it.uppercase() }
+        if (name.isEmpty() || !tracker.located) {
+            answer("Не розчув назву. Точку не записано.")
+            return
+        }
+        if (tracker.points.any { it.name.equals(name, true) }) {
+            answer("Точка $name уже є. Скажи іншу назву ще раз.")
+            return
+        }
+        val p = tracker.addPoint(name)
+        store.save(tracker)
+        refreshWords()
+        if (running) takePhoto { keepPhoto(p, it) }
+        answer("Точку $name записано.")
+    }
+
+    /** Їхати за голосом: якщо не можна - пояснюємо чому. */
+    private fun byVoice(reply: String, action: () -> Unit) {
+        val why = whyNotDrive()
+        if (why != null) {
+            answer(why.replace("👣 ", "").replace("▶️ ", "").replace(" 📷", " камеру"))
+            return
+        }
+        if (pilot.active) pilot.stop("")
+        answer(reply)
+        action()
+    }
+
+    private fun lapsSpoken(n: Int) = when (n) {
+        0 -> "без зупинки"
+        1 -> "одне коло"
+        2 -> "два кола"
+        3 -> "три кола"
+        4 -> "чотири кола"
+        else -> "$n кіл"
+    }
+
+    private fun obey(h: Heard) {
+        val here = tracker.position
+        when (h.ask) {
+            Ask.STOP -> onVoiceStop()
+            Ask.YES, Ask.NO -> {}
+            Ask.RESUME -> lastTask?.let { t -> byVoice("Продовжую.") { start("продовження", true, t) } } ?: answer("Нема що продовжувати.")
+            Ask.CANCEL -> {
+                if (pilot.active) stopDriving("Скасовано")
+                lastTask = null
+                target = null
+                answer("Скасовано.")
+            }
+            Ask.FORWARD -> byVoice("Їду вперед на один метр.") { driveMeter() }
+            Ask.BACK -> byVoice("Їду назад на один метр. Ззаду я не бачу.") { start("назад", false) { pilot.back(1.0, it) } }
+            Ask.LEFT -> byVoice("Повертаю ліворуч.") { start("ліворуч", false) { pilot.turnBy(Math.PI / 2, it) } }
+            Ask.RIGHT -> byVoice("Повертаю праворуч.") { start("праворуч", false) { pilot.turnBy(-Math.PI / 2, it) } }
+            Ask.AROUND -> byVoice("Розвертаюсь.") { start("розворот", false) { pilot.turnBy(Math.PI, it) } }
+            Ask.TURN_CLOCK -> byVoice("Повертаюсь ${Commands.clock(Commands.hourTurn(h.number))}.") {
+                start("на ${h.number} год", false) { pilot.turnBy(Commands.hourTurn(h.number), it) }
+            }
+            Ask.TURN_NORTH -> tracker.north?.let { n -> byVoice("Повертаюсь на північ.") { start("на північ", false) { pilot.turnTo(n, it) } } }
+                ?: answer("Не знаю, де північ. Спрямуй камеру на північ і скажи: запам'ятай північ.")
+            Ask.SLOWER, Ask.FASTER -> {
+                pilot.maxSpeed = (pilot.maxSpeed * if (h.ask == Ask.FASTER) 1.4 else 1 / 1.4).coerceIn(14.0, 55.0)
+                store.savePilot(pilot)
+                answer("Швидкість ${Commands.speed(pilot.maxSpeed)}.")
+            }
+            Ask.GO, Ask.GO_BASE -> {
+                val p = tracker.points.firstOrNull { it.name.equals(if (h.ask == Ask.GO_BASE) "База" else h.point, true) }
+                if (p == null) answer(if (h.ask == Ask.GO_BASE) "Точки база ще нема." else "Такої точки не знаю.")
+                else byVoice("Їду до точки ${Commands.aloud(p.name)}. ${Commands.meters(here.floorDistance(p.pos)).replaceFirstChar { it.uppercase() }}.") { driveTo(p) }
+            }
+            Ask.SAVE_POINT -> if (!tracker.located || !running) answer("Спершу маю зрозуміти, де я.") else {
+                answer("Як її назвати?")
+                naming = true
+                namingUntil = SystemClock.elapsedRealtime() + 12_000
+                voice.freeSpeech = true
+            }
+            Ask.DELETE_POINT -> {
+                val p = tracker.points.firstOrNull { it.name == h.point }
+                if (p == null) answer("Такої точки не знаю.") else {
+                    answer("Видалити точку ${Commands.aloud(p.name)}? Скажи так або ні.")
+                    question = {
+                        tracker.points.remove(p)
+                        if (target === p) target = null
+                        store.save(tracker)
+                        refreshWords()
+                        answer("Точку видалено.")
+                    }
+                    questionUntil = SystemClock.elapsedRealtime() + 12_000
+                }
+            }
+            Ask.LIST_POINTS -> answer(if (tracker.points.isEmpty()) "Точок ще нема." else "Є точки: ${tracker.points.joinToString(", ") { Commands.aloud(it.name) }}.")
+            Ask.WHERE_POINT -> {
+                val p = tracker.points.firstOrNull { it.name == h.point }
+                if (p == null || !tracker.located) answer("Не знаю, де я, тому не підкажу.") else {
+                    val g = tracker.guideTo(p.pos)
+                    answer("${Commands.aloud(p.name).replaceFirstChar { it.uppercase() }} ${Commands.clock(g.turn)}, ${Commands.meters(g.distance)}.")
+                }
+            }
+            Ask.LOOP -> {
+                val side = h.clockwise ?: clockwise
+                if (Loop.of(tracker.loop, side) == null) answer("Периметр ще не намальований.")
+                else byVoice("Їду по периметру${if (h.clockwise == null) "" else if (side) " за годинником" else " проти годинника"}, ${lapsSpoken(h.number)}.") { driveLoop(side, h.number) }
+            }
+            Ask.LIST_MARKERS -> answer(if (tracker.markers.isEmpty()) "Міток ще нема." else "Є мітки: ${tracker.markers.values.joinToString(", ") { it.name }}.")
+            Ask.WHAT_MARKER -> {
+                val now = SystemClock.elapsedRealtime()
+                val s = seen.values.filter { now - it.ms < 1500 }.minByOrNull { it.distance }
+                answer(if (s == null) "Міток у кадрі не бачу." else "Це ${tracker.markers[s.id]?.name ?: "нова мітка ${s.id}"}, до неї ${Commands.meters(s.distance)}.")
+            }
+            Ask.PARK_ON, Ask.PARK_OFF -> {
+                setPark(h.ask == Ask.PARK_ON)
+                answer(if (parkOn) "Парктронік увімкнено." else "Парктронік вимкнено.")
+            }
+            Ask.AHEAD -> answer(
+                when {
+                    !parkOn -> "Спершу увімкни парктронік."
+                    !hasDepth -> "Цей телефон не міряє відстань камерою."
+                    obstacle != null && SystemClock.elapsedRealtime() - obstacleMs < 1500 -> "Попереду перешкода, ${Commands.meters(obstacle ?: 0.0)}."
+                    else -> "Перешкод не бачу, але можу помилятись."
+                }
+            )
+            Ask.WHERE_AM_I -> {
+                val p = tracker.points.minByOrNull { it.pos.floorDistance(here) }
+                answer(
+                    when {
+                        !tracker.located || lens != null -> "Ще не знаю. Покажи мені мітку."
+                        p == null -> "Я на карті, але точок ще нема."
+                        p.pos.floorDistance(here) < 0.4 -> "Я на точці ${Commands.aloud(p.name)}."
+                        else -> "Я за ${Commands.meters(p.pos.floorDistance(here))} від точки ${Commands.aloud(p.name)}."
+                    }
+                )
+            }
+            Ask.BATTERY -> {
+                val b = (getSystemService(Context.BATTERY_SERVICE) as BatteryManager).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                answer("Заряд телефона ${Commands.percent(b)}.")
+            }
+            Ask.WHAT_HAPPENED -> answer(alarms.log.firstOrNull()?.let { "Останнє попередження: ${it.code.text}." } ?: "Попереджень не було.")
+            Ask.SAVE_NORTH -> if (!tracker.located) answer("Спершу маю зрозуміти, де я.") else {
+                tracker.north = tracker.heading
+                store.save(tracker)
+                answer("Північ запам'ятав.")
+            }
+            Ask.WHERE_NORTH -> answer(tracker.north?.let { "Північ ${Commands.clock(wrapAngle(it - tracker.heading))}." } ?: "Не знаю. Спрямуй камеру на північ і скажи: запам'ятай північ.")
+            Ask.LOCK -> {
+                voice.locked = true
+                showToggles()
+                answer("Команди заблоковано.")
+            }
+            Ask.UNLOCK -> {
+                voice.locked = false
+                showToggles()
+                answer("Команди розблоковано.")
+            }
+            Ask.MOTORS -> answer("Мотори голосом не вмикаю. Постав мене рівно і торкнись кнопки Нога.")
+            Ask.HELLO -> answer("Чую.")
+            Ask.HELP -> answer("Кажи: вперед, назад, їдь до точки, периметр, де ти.")
+        }
+    }
+
     // ==================== Запуск і зупинка камери ====================
 
     override fun onResume() {
         super.onResume()
-        if (session == null && !createSession()) return
+        ticker.removeCallbacks(tick)
+        ticker.post(tick)
+        ticker.removeCallbacks(frames)
+        ticker.post(frames)
+        pace.wake(SystemClock.elapsedRealtime())
+        val l = lens
+        if (l != null) wide.open(l) else startAr()
+        if (voice.listen && voice.hasModel &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) listenNow()
+        if (voice.answer) voice.openMouth()
+    }
+
+    private fun startAr() {
+        if (running || session == null && !createSession()) return
         try {
             session!!.resume()
         } catch (_: CameraNotAvailableException) {
@@ -407,29 +1688,38 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         running = true
         displayChanged = true
         tracker.forgetSights()
+        obstacles.reset()
         surface.onResume()
-        ticker.removeCallbacks(tick)
-        ticker.post(tick)
+    }
+
+    private fun stopAr() {
+        if (!running) return
+        // спершу зупиняємо малювання: воно звертається до сесії
+        surface.onPause()
+        session?.pause()
+        running = false
     }
 
     override fun onPause() {
         super.onPause()
-        pilot.stop("")
-        holding = false
+        if (pilot.active) finishTrip("Екран закрито")
+        if (scanning) finishScan()
+        photoWanted = null
+        driver.release()
         Board.release()
         ticker.removeCallbacks(tick)
-        if (running) {
-            // спершу зупиняємо малювання: воно звертається до сесії
-            surface.onPause()
-            session?.pause()
-            running = false
-        }
+        ticker.removeCallbacks(frames)
+        voice.stopListening()
+        endNaming()
+        wide.close()                                         // який об'єктив вибрано, пам'ятає lens
+        stopAr()
     }
 
     override fun onDestroy() {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         worker.shutdown()
-        beeper.release()
+        beeper.close()
+        voice.close()
         session?.close()
         session = null
         super.onDestroy()
@@ -453,8 +1743,10 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             s.configure(Config(s).apply {
                 setFocusMode(Config.FocusMode.AUTO)
                 setUpdateMode(Config.UpdateMode.LATEST_CAMERA_IMAGE)
-                setPlaneFindingMode(Config.PlaneFindingMode.DISABLED)
+                setPlaneFindingMode(Config.PlaneFindingMode.HORIZONTAL)     // щоб знайти підлогу
                 setLightEstimationMode(Config.LightEstimationMode.DISABLED)
+                hasDepth = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+                if (hasDepth) setDepthMode(Config.DepthMode.AUTOMATIC)
             })
             // чим чіткіший знімок, тим далі видно мітки; понад 1280 лише гріє телефон
             s.getSupportedCameraConfigs(CameraConfigFilter(s))
@@ -477,6 +1769,8 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         picture.create()
+        gridPicture.create()
+        glReady = true
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -486,12 +1780,19 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         displayChanged = true
     }
 
-    private class Shot(val world: Vec, val direction: Double, val matrix: FloatArray)
+    /** drawn - цей кадр показано на екрані, тож лінії й точки малюємо саме під нього. */
+    private class Shot(val world: Vec, val direction: Double, val eye: RoomOverlay.Eye, val drawn: Boolean)
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        look(true)
+    }
+
+    /** Бере свіжий кадр камери: рахує місце, шукає мітки й перешкоди; draw - ще й малює його. */
+    private fun look(draw: Boolean) {
         val s = session ?: return
+        if (!running) return
         try {
             if (displayChanged) {
                 displayChanged = false
@@ -500,7 +1801,13 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             }
             s.setCameraTextureName(picture.texture)
             val frame = s.update()
-            picture.draw(frame)
+            val around = orbit
+            if (draw) {
+                if (around != null) {
+                    picture.skip(frame)
+                    drawRoom3d(around)
+                } else picture.draw(frame)
+            } else picture.skip(frame)
 
             val camera = frame.camera
             if (camera.trackingState != TrackingState.TRACKING) {
@@ -511,9 +1818,11 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             val view = FloatArray(16)
             val projection = FloatArray(16)
             val both = FloatArray(16)
+            val inverse = FloatArray(16)
             camera.getViewMatrix(view, 0)
             camera.getProjectionMatrix(projection, 0, 0.05f, 100f)
             Matrix.multiplyMM(both, 0, projection, 0, view, 0)
+            Matrix.invertM(inverse, 0, both, 0)
 
             val pose = camera.displayOrientedPose
             val back = pose.zAxis
@@ -521,13 +1830,32 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             // дивимось майже прямо в підлогу чи стелю - напрямок показує верх екрана
             val forward = if (abs(back[1]) < 0.9f) Vec(-back[0].toDouble(), 0.0, -back[2].toDouble())
             else Vec(up[0].toDouble(), 0.0, up[2].toDouble()) * (if (back[1] > 0) 1.0 else -1.0)
-            val shot = Shot(Vec(pose.tx().toDouble(), pose.ty().toDouble(), pose.tz().toDouble()), forward.azimuth, both)
-            post { onShot(shot) }
+            if (draw && around == null && (gridOnVideo || scanning) && gridFits) mesh?.let { m ->
+                val onMap = FloatArray(16)
+                Matrix.multiplyMM(onMap, 0, both, 0, mapToWorld, 0)
+                gridPicture.draw(m, onMap, gridAlpha)
+            }
+            val eye = RoomOverlay.Eye(both, inverse, 1.0 / projection[0], 1.0 / projection[5], asin(-back[1].toDouble().coerceIn(-1.0, 1.0)))
+            val shot = Shot(Vec(pose.tx().toDouble(), pose.ty().toDouble(), pose.tz().toDouble()), forward.azimuth, eye, draw)
+            post(draw) { onShot(shot) }
 
+            photoWanted?.let { done -> if (snap(frame, done)) photoWanted = null }
             val now = SystemClock.elapsedRealtime()
+            if (scanning && now - lastFacesMs >= meshPauseMs) {
+                lastFacesMs = now
+                collectFaces(s)
+            }
+            if (now - lastFloorMs >= FLOOR_EVERY_MS) {
+                lastFloorMs = now
+                findFloor(s, pose.ty())
+            }
             if (openCvReady && now - lastDetectMs >= DETECT_EVERY_MS && detecting.compareAndSet(false, true)) {
                 lastDetectMs = now
                 if (!startDetection(frame, now)) detecting.set(false)
+            }
+            if ((parkOn || scanning) && hasDepth && now - lastDepthMs >= DEPTH_EVERY_MS && measuring.compareAndSet(false, true)) {
+                lastDepthMs = now
+                if (!startDepth(frame, forward, now)) measuring.set(false)
             }
         } catch (_: CameraNotAvailableException) {
             runOnUiThread { status.text = "Камера недоступна. Відкрий цей екран ще раз" }
@@ -536,16 +1864,117 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
     }
 
+    /** Сітка на темному тлі, вигляд з боку; накладка малює на ній точки й робота. */
+    private fun drawRoom3d(o: Orbit) {
+        GLES20.glClearColor(0.06f, 0.06f, 0.08f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        val m = mesh ?: return
+        val c = m.center
+        val view = FloatArray(16)
+        val projection = FloatArray(16)
+        val onMap = FloatArray(16)
+        val eyeAt = c + Vec(cos(o.lift) * sin(o.turn), sin(o.lift), cos(o.lift) * cos(o.turn)) * o.far
+        Matrix.setLookAtM(
+            view, 0, eyeAt.x.toFloat(), eyeAt.y.toFloat(), eyeAt.z.toFloat(),
+            c.x.toFloat(), c.y.toFloat(), c.z.toFloat(), 0f, 1f, 0f
+        )
+        Matrix.perspectiveM(projection, 0, 50f, viewWidth.toFloat() / viewHeight, 0.1f, 100f)
+        Matrix.multiplyMM(onMap, 0, projection, 0, view, 0)
+        gridPicture.draw(m, onMap, 1f, eyeAt)
+        // накладка рахує у світі ARCore, тож переводимо
+        val worldToMap = FloatArray(16)
+        val world = FloatArray(16)
+        val inverse = FloatArray(16)
+        Matrix.invertM(worldToMap, 0, mapToWorld, 0)
+        Matrix.multiplyMM(world, 0, onMap, 0, worldToMap, 0)
+        Matrix.invertM(inverse, 0, world, 0)
+        val eye = RoomOverlay.Eye(world, inverse, 1.0, 1.0, 0.0)
+        runOnUiThread { if (orbit != null && !isFinishing) overlay.show(tracker, target, emptyList(), eye) }
+    }
+
+    /** Підлога й стіни, які ARCore впізнав як рівні поверхні. */
+    private fun collectFaces(s: Session) {
+        val frame = frameOfMap
+        val found = s.getAllTrackables(Plane::class.java).filter {
+            it.trackingState == TrackingState.TRACKING && it.subsumedBy == null && it.type != Plane.Type.HORIZONTAL_DOWNWARD_FACING
+        }.mapNotNull { p ->
+            val edge = p.polygon
+            edge.rewind()
+            val points = ArrayList<Vec>()
+            while (edge.remaining() >= 2) {
+                val at = p.centerPose.transformPoint(floatArrayOf(edge.get(), 0f, edge.get()))
+                points += frame.toMap(Vec(at[0].toDouble(), at[1].toDouble(), at[2].toDouble()))
+            }
+            val n = p.centerPose.yAxis
+            if (points.size < 3) null
+            else Scan.Face(
+                if (p.type == Plane.Type.VERTICAL) Scan.Kind.WALL else Scan.Kind.FLAT,
+                frame.turn(Vec(n[0].toDouble(), n[1].toDouble(), n[2].toDouble())), points
+            )
+        }
+        // попередня сітка ще рахується - не збираємо чергу
+        if (!meshing.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                if (scanning) {
+                    val began = SystemClock.elapsedRealtime()
+                    scan.addFaces(found)
+                    publishMesh()
+                    // велика кімната рахується довше: лишаємо час на мітки
+                    meshPauseMs = maxOf(1000L, (SystemClock.elapsedRealtime() - began) * 4)
+                }
+            } finally {
+                meshing.set(false)
+            }
+        }
+    }
+
+    /** Кадр камери як фото, повернуте так, як тримають телефон. */
+    private fun snap(frame: Frame, done: (Bitmap) -> Unit): Boolean {
+        val s = session ?: return false
+        val raw = try {
+            frame.acquireCameraImage().use { image ->
+                val sensor = (getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(s.cameraConfig.cameraId)
+                    .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                @Suppress("DEPRECATION")
+                Photos.copy(image, (sensor - windowManager.defaultDisplay.rotation * 90 + 360) % 360)
+            }
+        } catch (_: NotYetAvailableException) {
+            return false
+        }
+        worker.execute {
+            try {
+                val b = Photos.bitmap(raw)
+                runOnUiThread { if (!isFinishing && !isDestroyed) done(b) }
+            } catch (_: Exception) {
+                runOnUiThread { toast("Фото не вийшло") }
+            }
+        }
+        return true
+    }
+
+    /** Підлога - найнижча велика горизонтальна поверхня під телефоном: стіл і диван вищі. */
+    private fun findFloor(s: Session, cameraY: Float) {
+        val flat = s.getAllTrackables(Plane::class.java).filter {
+            it.trackingState == TrackingState.TRACKING && it.type == Plane.Type.HORIZONTAL_UPWARD_FACING &&
+                it.subsumedBy == null && it.extentX * it.extentZ > 0.2f && it.centerPose.ty() < cameraY - 0.2f
+        }
+        val biggest = flat.maxOfOrNull { it.extentX * it.extentZ } ?: return
+        val y = flat.filter { it.extentX * it.extentZ > biggest * 0.2f }.minOf { it.centerPose.ty() }.toDouble()
+        floorWorldY = y
+        runOnUiThread { if (!isFinishing) tracker.onFloor(y) }
+    }
+
     /** Не даємо головному потоку назбирати чергу кадрів: наступний - лише після попереднього. */
-    private fun post(action: () -> Unit) {
-        if (!framePosted.compareAndSet(false, true)) return
+    private fun post(always: Boolean = false, action: () -> Unit) {
+        if (!framePosted.compareAndSet(false, true) && !always) return
         runOnUiThread {
             framePosted.set(false)
             if (!isFinishing) action()
         }
     }
 
-    private fun startDetection(frame: com.google.ar.core.Frame, now: Long): Boolean {
+    private fun startDetection(frame: Frame, now: Long): Boolean {
         val image = try {
             frame.acquireCameraImage()
         } catch (_: NotYetAvailableException) {
@@ -589,6 +2018,70 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         return true
     }
 
+    /** Карта глибини ARCore: скільки метрів до кожної точки кадру. */
+    private fun startDepth(frame: Frame, forward: Vec, now: Long): Boolean {
+        val floor = floorWorldY
+        val recording = scanning
+        if (floor.isNaN() && !recording) return false
+        val w: Int
+        val h: Int
+        val depth: ShortArray
+        val sure: ByteArray
+        try {
+            frame.acquireRawDepthImage16Bits().use { image ->
+                if (image.timestamp == lastDepthStamp) return false        // ARCore ще не порахував нової
+                lastDepthStamp = image.timestamp
+                w = image.width
+                h = image.height
+                depth = ShortArray(w * h)
+                val plane = image.planes[0]
+                val b = plane.buffer.order(ByteOrder.nativeOrder())
+                for (y in 0 until h) for (x in 0 until w) depth[y * w + x] = b.getShort(y * plane.rowStride + x * plane.pixelStride)
+            }
+            frame.acquireRawDepthConfidenceImage().use { image ->
+                sure = ByteArray(w * h)
+                val plane = image.planes[0]
+                for (y in 0 until h) for (x in 0 until w) sure[y * w + x] = plane.buffer.get(y * plane.rowStride + x * plane.pixelStride)
+            }
+        } catch (_: NotYetAvailableException) {
+            return false
+        }
+        val matrix = FloatArray(16)
+        frame.camera.pose.toMatrix(matrix, 0)
+        val k = frame.camera.textureIntrinsics
+        val size = k.imageDimensions
+        val kx = w.toDouble() / size[0]
+        val ky = h.toDouble() / size[1]
+        val f = k.focalLength
+        val c = k.principalPoint
+        val pose = CameraPose(matrix)
+        val toMap = frameOfMap
+        // той самий вид удруге нічого не додає, лише гріє телефон
+        val here = pose.point(Vec(0.0, 0.0, 0.0))
+        val fresh = recording && movedEnough(scanEye, here, scanTurn, forward.azimuth)
+        if (fresh) {
+            scanEye = here
+            scanTurn = forward.azimuth
+        }
+        worker.execute {
+            try {
+                if (fresh && scanning) {
+                    scan.addDepth(w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, toMap)
+                }
+                if (!parkOn || floor.isNaN()) return@execute
+                val d = obstacles.look(w, h, depth, sure, f[0] * kx, f[1] * ky, c[0] * kx, c[1] * ky, pose, forward, floor)
+                runOnUiThread {
+                    obstacle = d
+                    obstacleMs = now
+                }
+            } catch (_: Exception) {
+            } finally {
+                measuring.set(false)
+            }
+        }
+        return true
+    }
+
     // ==================== Головний потік ====================
 
     private fun onSights(sights: List<MarkerSight>) {
@@ -605,29 +2098,57 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         noticeUntil = SystemClock.elapsedRealtime() + 4000
     }
 
-    private fun onLost(why: TrackingFailureReason) {
-        status.text = when (why) {
+    private fun lostText(why: TrackingFailureReason): String {
+        return when (why) {
             TrackingFailureReason.INSUFFICIENT_LIGHT -> "Темно. Увімкни світло"
             TrackingFailureReason.EXCESSIVE_MOTION -> "Надто швидко. Рухай телефон повільніше"
             TrackingFailureReason.INSUFFICIENT_FEATURES -> "Нема за що зачепитись. Покажи меблі чи кут кімнати, не голу стіну"
             TrackingFailureReason.CAMERA_UNAVAILABLE -> "Камера зайнята іншою програмою"
             else -> "Оглядаюсь. Повільно поводи телефоном у боки"
         }
+    }
+
+    private fun onLost(why: TrackingFailureReason) {
+        val now = SystemClock.elapsedRealtime()
+        status.text = (if (now < noticeUntil) "$notice\n" else "") + lostText(why)
         guide.visibility = View.GONE
-        overlay.show(tracker, target, emptyList(), null)
+        if (orbit == null) overlay.show(tracker, target, emptyList(), null)
+    }
+
+    /** Потоки GL і worker беруть положення карти звідси. */
+    private fun rememberFrame() {
+        gridFits = tracker.located && !gridLoose
+        frameOfMap = tracker.frame
+        val zero = tracker.toWorld(Vec(0.0, 0.0, 0.0))
+        val m = FloatArray(16)
+        listOf(Vec(1.0, 0.0, 0.0), Vec(0.0, 1.0, 0.0), Vec(0.0, 0.0, 1.0)).forEachIndexed { i, axis ->
+            val a = tracker.toWorld(axis) - zero
+            m[i * 4] = a.x.toFloat()
+            m[i * 4 + 1] = a.y.toFloat()
+            m[i * 4 + 2] = a.z.toFloat()
+        }
+        m[12] = zero.x.toFloat()
+        m[13] = zero.y.toFloat()
+        m[14] = zero.z.toFloat()
+        m[15] = 1f
+        mapToWorld = m
     }
 
     private fun onShot(shot: Shot) {
         tracker.onCamera(shot.world, shot.direction)
         val now = SystemClock.elapsedRealtime()
+        trackedMs = now
+        rememberFrame()
         if (tracker.located) pilot.onPose(tracker.position, tracker.heading, now)
-        val visible = seen.values.filter { now - it.ms < SHOW_MARKER_MS }
-        overlay.show(tracker, target, visible, shot.matrix)
+        val visible = seen.values.filter { now - it.ms < maxOf(SHOW_MARKER_MS, frameMs * 2 + 200) }
+        pace.onPose(shot.world, shot.direction, now)
+        if (orbit == null && shot.drawn) overlay.show(tracker, target, visible, shot.eye)
         map.show(tracker, target)
 
         val lines = mutableListOf<String>()
         if (!openCvReady) lines += "Пошук міток не запустився"
         driveText(now)?.let { lines += it }
+        alarms.current?.let { lines += "⚠️ ${it.beeps} пік: ${it.text}" }
         if (Board.notice.isNotEmpty() && !Board.motors) lines += Board.notice
         lines += when {
             now < noticeUntil && notice.isNotEmpty() -> notice
@@ -636,12 +2157,20 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             visible.isEmpty() -> "Знаю, де я. Міток у кадрі нема"
             else -> "Знаю, де я. Бачу: " + visible.joinToString { tracker.markers[it.id]?.name ?: "нова ${it.id}" }
         }
-        lines += String.format(Locale.US, "Пройдено %.1f м, міток %d, точок %d", tracker.walked, tracker.markers.size, tracker.points.size) +
-            if (tracker.correction > 0.005) String.format(Locale.US, ", мітка поправила на %.0f см", tracker.correction * 100) else ""
+        if (parked) lines += "🅿️ Стоянка, ${pace.parkPerMinute} кадрів за хвилину. Торкнись екрана - відео стане плавним"
+        if (scanning) lines += "⏺ Сканую: $scanText. Веди телефоном повільно, за 1-3 м від предметів" + if (hasDepth) "" else ". Телефон бачить лише великі рівні поверхні"
+        val near = obstacle
+        if (parkOn) lines += when {
+            tracker.floorY == null -> "Парктронік: ще не бачу підлоги"
+            !hasDepth -> "Парктронік: лише розмітка, телефон не міряє відстань"
+            now - obstacleMs > 1500 -> "Парктронік: відстані ще нема, треба трохи рухатись"
+            near == null -> "Парктронік: перешкод не бачу"
+            else -> String.format(Locale.US, "Парктронік: перешкода за %.0f см", near * 100)
+        }
         status.text = lines.joinToString("\n")
 
         val goal = target
-        if (goal == null || !tracker.located) {
+        if (goal == null || !tracker.located || overlay.edit != Edit.NONE) {
             guide.visibility = View.GONE
         } else {
             val g = tracker.guideTo(goal.pos)
@@ -661,7 +2190,7 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
     }
 
-    // ==================== Кнопки ====================
+    // ==================== Вікна й дрібниці ====================
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
@@ -669,6 +2198,52 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         if (running && tracker.located) return true
         toast("Спершу телефон має зрозуміти, де він. Дивись підказку зверху")
         return false
+    }
+
+    private fun panel() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(8), dp(20), dp(8))
+    }
+
+    private fun small(s: String) = TextView(this).apply {
+        text = s
+        textSize = 13f
+        setPadding(0, dp(6), 0, dp(6))
+    }
+
+    private fun check(title: String, on: Boolean, changed: (Boolean) -> Unit) = CheckBox(this).apply {
+        text = title
+        isChecked = on
+        setOnCheckedChangeListener { _, v -> changed(v) }
+    }
+
+    private fun text(box: LinearLayout, title: String, start: String): EditText {
+        box.addView(small(title))
+        return EditText(this).apply {
+            setText(start)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }.also { box.addView(it) }
+    }
+
+    private fun number(box: LinearLayout, title: String, start: Int) =
+        text(box, title, "$start").apply { inputType = InputType.TYPE_CLASS_NUMBER }
+
+    private fun slider(box: LinearLayout, title: String, low: Int, high: Int, start: Int, unit: String = "%", changed: (Int) -> Unit) {
+        val name = small("$title: $start$unit")
+        box.addView(name)
+        box.addView(SeekBar(this).apply {
+            max = high - low
+            progress = start - low
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    name.text = "$title: ${value + low}$unit"
+                    changed(value + low)
+                }
+
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {}
+            })
+        })
     }
 
     private fun askText(title: String, start: String, number: Boolean = false, done: (String) -> Unit) {
@@ -703,17 +2278,43 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         val free = ('А'..'Я').map { it.toString() }.firstOrNull { n -> tracker.points.none { it !== p && it.name == n } } ?: "Точка"
         p.name = free
         store.save(tracker)
+        refreshWords()
         if (tracker.markers.isEmpty()) toast("Міток на карті ще нема: без них точка зникне, коли закриєш цей екран")
-        askText("Точку записано. Як назвати?", free) {
-            p.name = it
-            store.save(tracker)
+        // фото того, що видно з точки, теж робимо в цю мить
+        var photo: Bitmap? = null
+        var named = false
+        takePhoto {
+            photo = it
+            if (named) keepPhoto(p, it)
         }
+
+        fun name(s: String) {
+            var unique = s
+            var n = 2
+            while (tracker.points.any { it !== p && it.name.equals(unique, true) }) unique = "$s ${n++}"
+            p.name = unique
+            named = true
+            store.save(tracker)
+            refreshWords()
+            photo?.let { keepPhoto(p, it) }
+        }
+
+        val ideas = listOf(free, "Стіл", "Двері", "Стіна", "Вікно", "Шафа", "Диван", "Кухня", "Зарядка", "База")
+        AlertDialog.Builder(this).setTitle("Точку записано. Як назвати?")
+            .setItems((ideas + "✏️ Інша назва").toTypedArray()) { _, i ->
+                if (i < ideas.size) name(ideas[i]) else {
+                    name(free)                                // якщо передумають друкувати, точка лишиться з літерою
+                    askText("Назва точки", "") { name(it) }
+                }
+            }
+            .setOnCancelListener { name(free) }
+            .show()
     }
 
     private fun askTarget() {
         if (!ready()) return
         if (tracker.points.isEmpty()) {
-            toast("Точок ще нема. Стань на місце і натисни «+ Точка»")
+            toast("Точок ще нема. Стань на місце і натисни 📍")
             return
         }
         choose("Куди йти?", tracker.points.map { it.name } + "Нікуди, прибрати стрілку") { i ->
@@ -739,62 +2340,62 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     }
 
     private fun showMenu() {
-        choose(
-            "Меню",
-            listOf("Мітки (${tracker.markers.size})", "Точки (${tracker.points.size})", "Розмір мітки: ${store.markerMm} мм", "Дозволи", "Нова карта (стерти все)",
-                String.format(Locale.US, "Швидкість: %.1f км/год", pilot.maxSpeed * 0.036), "Вивчити рух заново",
-                "Сила автопілота: " + if (Board.autoDegrees > 0) "${Board.autoDegrees}°" else "невідомо")
-        ) { i ->
-            when (i) {
-                0 -> showMarkers()
-                1 -> showPoints()
-                2 -> askText("Сторона чорного квадрата, мм", store.markerMm.toString(), true) { s ->
-                    val mm = s.toIntOrNull()
-                    if (mm == null || mm !in 30..500) {
-                        toast("Від 30 до 500 мм")
-                    } else {
-                        store.markerMm = mm
-                        markerSide = mm / 1000.0
-                        tracker.forgetSights()
-                        store.save(tracker)
-                        if (tracker.markers.isNotEmpty()) toast("Записані мітки міряні старим розміром. Краще зроби нову карту")
-                    }
-                }
-                5 -> {
-                    val speeds = listOf(14.0, 20.0, 28.0, 40.0, 55.0)
-                    choose("Найбільша швидкість", speeds.map { String.format(Locale.US, "%.1f км/год", it * 0.036) }) { k ->
-                        pilot.maxSpeed = speeds[k]
-                        store.savePilot(pilot)
-                    }
-                }
-                7 -> {
-                    val send = Board.send
-                    if (send == null || Board.autoDegrees == 0) {
-                        toast("Підключи плату з новою прошивкою")
-                    } else {
-                        val degrees = listOf(8, 12, 15, 18, 21, 25)
-                        choose("Найбільший кут автопілота", degrees.map { "$it°" + if (it == 15) " (звичайно)" else "" }) { k ->
-                            send("H:${degrees[k]}\n")
-                        }
-                    }
-                }
-                6 -> {
-                    pilot.forwardSign = 0
-                    pilot.leftSign = 0
-                    store.savePilot(pilot)
-                    toast("Натисни «Їхати», і робот вивчить рух заново")
-                }
-                3 -> startActivity(Intent(this, PermissionsActivity::class.java))
-                4 -> AlertDialog.Builder(this).setTitle("Стерти карту?")
-                    .setMessage("Зникнуть усі мітки й точки. Повернути їх не можна.")
-                    .setPositiveButton("Стерти") { _, _ ->
-                        tracker.clear()
-                        target = null
-                        seen.clear()
-                        store.save(tracker)
-                    }
-                    .setNegativeButton("Ні", null).show()
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        items += String.format(Locale.US, "🏎️ Швидкість: %.1f км/год", pilot.maxSpeed * 0.036) to {
+            val speeds = listOf(14.0, 20.0, 28.0, 40.0, 55.0)
+            choose("Найбільша швидкість", speeds.map { String.format(Locale.US, "%.1f км/год", it * 0.036) }) { k ->
+                pilot.maxSpeed = speeds[k]
+                store.savePilot(pilot)
             }
+        }
+        items += "💪 Сила автопілота: " + (if (Board.autoDegrees > 0) "${Board.autoDegrees}°" else "невідомо") to {
+            val send = Board.send
+            if (send == null || Board.autoDegrees == 0) toast("Підключи плату з новою прошивкою")
+            else {
+                val degrees = listOf(8, 12, 15, 18, 21, 25)
+                choose("Найбільший кут автопілота", degrees.map { "$it°" + if (it == 15) " (звичайно)" else "" }) { k -> send("H:${degrees[k]}\n") }
+            }
+        }
+        items += "🧭 Куди йти: стрілка на екрані" to { askTarget() }
+        items += "📍 Точки (${tracker.points.size}): фото, назва, видалити" to { showPoints() }
+        items += "🔳 Мітки (${tracker.markers.size})" to { showMarkers() }
+        items += "📏 Перевірка похибки" to { askCheck() }
+        items += "🧭 Північ: " + (if (tracker.north == null) "не задано" else "задано") to {
+            if (ready()) {
+                tracker.north = tracker.heading
+                store.save(tracker)
+                toast("Північ там, куди зараз дивиться камера")
+            }
+        }
+        items += "🎞️ Кадри: їзда ${pace.driveFps}/с, стоянка ${pace.parkPerMinute}/хв" to { askFrames() }
+        items += "🔔 Звукові попередження" to { showLog() }
+        items += "📈 Журнал останньої поїздки" to { shareTrip() }
+        items += "🎓 Вивчити рух заново" to {
+            pilot.forwardSign = 0
+            pilot.leftSign = 0
+            store.savePilot(pilot)
+            toast("Торкнись ▶️, і робот вивчить рух заново")
+        }
+        items += "📐 Розмір мітки: ${store.markerMm} мм" to { askMarkerSize() }
+        items += "🔑 Дозволи" to { startActivity(Intent(this, PermissionsActivity::class.java)) }
+        choose("Меню", items.map { it.first }) { items[it].second() }
+    }
+
+    private fun shareTrip() {
+        val f = store.lastTrip()
+        if (f == null) toast("Поїздок ще не було") else share(f)
+    }
+
+    private fun askMarkerSize() = askText("Сторона чорного квадрата, мм", store.markerMm.toString(), true) { s ->
+        val mm = s.toIntOrNull()
+        if (mm == null || mm !in 30..500) {
+            toast("Від 30 до 500 мм")
+        } else {
+            store.markerMm = mm
+            markerSide = mm / 1000.0
+            tracker.forgetSights()
+            store.save(tracker)
+            if (tracker.markers.isNotEmpty()) toast("Записані мітки міряні старим розміром. Краще почни порожню карту")
         }
     }
 
@@ -827,16 +2428,24 @@ class RoomActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         }
         choose("Точки", tracker.points.map { it.name }) { i ->
             val p = tracker.points[i]
-            choose(p.name, listOf("Перейменувати", "Видалити")) { action ->
-                if (action == 0) {
+            choose(p.name, listOf("✏️ Перейменувати", "🗑️ Видалити", "🖼️ Фото і звірка", "📸 Зняти фото заново")) { action ->
+                if (action == 2) showPhoto(p)
+                else if (action == 3) {
+                    if (ready()) takePhoto {
+                        keepPhoto(p, it)
+                        toast("Фото точки «${p.name}» оновлено")
+                    }
+                } else if (action == 0) {
                     askText("Назва точки", p.name) {
                         p.name = it
                         store.save(tracker)
+                        refreshWords()
                     }
                 } else {
                     tracker.points.remove(p)
                     if (target === p) target = null
                     store.save(tracker)
+                    refreshWords()
                 }
             }
         }

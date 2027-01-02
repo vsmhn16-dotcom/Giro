@@ -18,6 +18,7 @@ object Board {
     var wheelsKnown = false         // плата вивчила напрямок коліс
     var speedKmh = 0f
     var leanDeg = 0f
+    var trimDeg = 0f                // кут рівноваги, який вивчив автопілот
     var autoState = 0               // див. рядок K у прошивці
     var autoDegrees = 0             // найбільший кут автопілота; 0 - плата ще не сказала
     private var heardMs = 0L

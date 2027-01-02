@@ -551,6 +551,7 @@ class MainActivity : AppCompatActivity(), SerialInputOutputManager.Listener {
             // стан автопілота,кут рівноваги,тяга нахилу,найбільший кут
             val v = line.substring(2).split(",").map { it.toIntOrNull() ?: return }
             Board.heardAuto(v[0])
+            if (v.size >= 2) Board.trimDeg = v[1] / 10f
             if (v.size == 4) Board.autoDegrees = v[3]
         } else if (line.startsWith("G:")) {
             // швидкість, десяті км/год; нахил і підмішаний кут, десяті градуса; стан

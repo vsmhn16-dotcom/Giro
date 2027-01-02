@@ -1,0 +1,370 @@
+package com.example.gyroremote
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.zip.ZipInputStream
+import kotlin.concurrent.thread
+
+/** Слова робота: слухає без інтернету (Vosk) і відповідає голосом телефона. */
+class Voice(private val context: Context) {
+    private companion object {
+        const val RATE = 16000
+        const val SITE = "https://alphacephei.com/vosk/models/"
+        const val TAIL_MS = 500L                  // стільки після відповіді ще чути відлуння
+    }
+
+    class ModelKind(val file: String, val title: String)
+
+    val kinds = listOf(
+        ModelKind("vosk-model-small-uk-v3-nano", "мала, 73 МБ"),
+        ModelKind("vosk-model-small-uk-v3-small", "більша, 133 МБ")
+    )
+
+    private val main = Handler(Looper.getMainLooper())
+    private val prefs = context.getSharedPreferences("voice", Context.MODE_PRIVATE)
+    private val modelDir = File(context.filesDir, "vosk-uk")
+
+    /** Робот почув фразу. Викликається в головному потоці. */
+    var onText: (String) -> Unit = {}
+
+    /** Почув «стоп», не чекаючи кінця фрази. */
+    var onStop: () -> Unit = {}
+
+    /** Стан для людини: завантаження, помилки. */
+    var onState: (String) -> Unit = {}
+
+    // ==================== Налаштування ====================
+
+    var listen: Boolean
+        get() = prefs.getBoolean("listen", false)
+        set(v) = prefs.edit().putBoolean("listen", v).apply()
+    var name: String
+        get() = prefs.getString("name", "Робот") ?: "Робот"
+        set(v) = prefs.edit().putString("name", v).apply()
+
+    /** Ще варіанти, як розпізнавач чує ім'я, через кому. */
+    var alias: String
+        get() = prefs.getString("alias", "") ?: ""
+        set(v) = prefs.edit().putString("alias", v).apply()
+    var needName: Boolean
+        get() = prefs.getBoolean("needName", true)
+        set(v) = prefs.edit().putBoolean("needName", v).apply()
+    var answer: Boolean
+        get() = prefs.getBoolean("answer", true)
+        set(v) = prefs.edit().putBoolean("answer", v).apply()
+    var locked: Boolean
+        get() = prefs.getBoolean("locked", false)
+        set(v) = prefs.edit().putBoolean("locked", v).apply()
+    var rate: Int
+        get() = prefs.getInt("rate", 100)
+        set(v) = prefs.edit().putInt("rate", v).apply()
+    var pitch: Int
+        get() = prefs.getInt("pitch", 100)
+        set(v) = prefs.edit().putInt("pitch", v).apply()
+    var volume: Int
+        get() = prefs.getInt("volume", 100)
+        set(v) = prefs.edit().putInt("volume", v).apply()
+
+    val names: List<String>
+        get() = (listOf(name) + alias.split(",")).map { Commands.clean(it) }.filter { it.isNotEmpty() && !it.contains(' ') }.distinct()
+            .ifEmpty { listOf("робот") }
+
+    // ==================== Модель ====================
+
+    val hasModel get() = File(modelDir, "ready").exists()
+
+    @Volatile var downloading = false
+        private set
+
+    fun download(kind: ModelKind) {
+        if (downloading) return
+        downloading = true
+        stopListening()
+        thread(name = "model") {
+            val zip = File(context.cacheDir, "model.zip")
+            val fresh = File(context.filesDir, "vosk-new")
+            var problem: String? = null
+            try {
+                fetch(SITE + kind.file + ".zip", zip)
+                tell("Розпаковую...")
+                fresh.deleteRecursively()
+                unpack(zip, fresh)
+                File(fresh, "ready").writeText(kind.file)
+                modelDir.deleteRecursively()
+                if (!fresh.renameTo(modelDir)) throw IOException("не вдалось записати")
+            } catch (e: Exception) {
+                problem = "Модель не завантажилась: ${e.message ?: "нема інтернету"}"
+                fresh.deleteRecursively()
+            }
+            zip.delete()
+            main.post {
+                downloading = false
+                onState(problem ?: "Модель готова")
+                if (problem == null && listen) startListening()
+            }
+        }
+    }
+
+    private fun tell(s: String) = main.post { onState(s) }
+
+    private fun fetch(address: String, to: File) {
+        val c = URL(address).openConnection() as HttpURLConnection
+        c.connectTimeout = 15_000
+        c.readTimeout = 30_000
+        try {
+            if (c.responseCode != 200) throw IOException("сайт відповів ${c.responseCode}")
+            val total = c.contentLengthLong
+            var done = 0L
+            var shown = -1L
+            c.inputStream.use { input ->
+                FileOutputStream(to).use { output ->
+                    val buffer = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                        done += n
+                        val p = if (total > 0) done * 100 / total else done / 1_000_000
+                        if (p != shown) {
+                            shown = p
+                            tell(if (total > 0) "Завантажую модель: $p%" else "Завантажую модель: $p МБ")
+                        }
+                    }
+                }
+            }
+            if (total > 0 && done != total) throw IOException("зв'язок обірвався")
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** В архіві все лежить в одній папці; кладемо її вміст просто в dir. */
+    private fun unpack(zip: File, dir: File) {
+        ZipInputStream(zip.inputStream().buffered()).use { z ->
+            while (true) {
+                val e = z.nextEntry ?: break
+                val name = e.name.substringAfter('/', "")
+                if (name.isEmpty()) continue
+                val f = File(dir, name)
+                // архів не повинен писати поза своєю папкою
+                if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) throw IOException("зіпсований архів")
+                if (e.isDirectory) f.mkdirs() else {
+                    f.parentFile?.mkdirs()
+                    FileOutputStream(f).use { z.copyTo(it) }
+                }
+            }
+        }
+        if (!File(dir, "conf").exists() && !File(dir, "am").exists()) throw IOException("це не модель Vosk")
+    }
+
+    // ==================== Слухаємо ====================
+
+    private var ear: Ear? = null
+    private var phrases = listOf<String>()
+    val listening get() = ear != null
+
+    /** Наступну фразу розпізнати будь-якими словами: людина називає точку. */
+    @Volatile var freeSpeech = false
+
+    fun setPhrases(list: List<String>) {
+        if (list == phrases) return
+        phrases = list
+        ear?.phrases = list
+    }
+
+    /** Чому не можемо слухати; null - слухаємо. */
+    fun startListening(): String? {
+        if (ear != null) return null
+        if (downloading) return "Модель ще завантажується"
+        if (!hasModel) return "Спершу завантаж модель мови: 🎤 Голос"
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return "Потрібен дозвіл на мікрофон"
+        }
+        ear = Ear(phrases).also { it.start() }
+        return null
+    }
+
+    fun stopListening() {
+        ear?.alive = false
+        ear = null
+    }
+
+    private inner class Ear(@Volatile var phrases: List<String>) : Thread("ear") {
+        @Volatile var alive = true
+
+        @SuppressLint("MissingPermission")
+        override fun run() {
+            var model: Model? = null
+            var commands: Recognizer? = null
+            var free: Recognizer? = null
+            var mic: AudioRecord? = null
+            try {
+                tell("Готую розпізнавання...")
+                model = Model(modelDir.path)
+                val words = knownWords()
+                val block = RATE / 10
+                val size = maxOf(AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), block * 8)
+                mic = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size
+                )
+                if (mic.state != AudioRecord.STATE_INITIALIZED) throw IOException("мікрофон зайнятий")
+                mic.startRecording()
+                tell("Слухаю")
+                var used: List<String>? = null
+                var wasFree = false
+                var stopped = false
+                val buffer = ShortArray(block)
+                while (alive) {
+                    val n = mic.read(buffer, 0, buffer.size)
+                    if (n <= 0) throw IOException("мікрофон замовк")
+                    if (used !== phrases) {
+                        used = phrases
+                        commands?.close()
+                        commands = Recognizer(model, RATE.toFloat(), json(used, words))
+                    }
+                    val isFree = freeSpeech && !talking()
+                    if (isFree && free == null) free = Recognizer(model, RATE.toFloat())
+                    val r = (if (isFree) free else commands) ?: continue
+                    if (isFree != wasFree) {
+                        r.reset()
+                        wasFree = isFree
+                    }
+                    if (r.acceptWaveForm(buffer, n)) {
+                        val text = JSONObject(r.result).optString("text")
+                        val already = stopped
+                        stopped = false
+                        if (text.isNotBlank()) hear(text, already)
+                    } else if (!stopped && Commands.isStop(JSONObject(r.partialResult).optString("partial"))) {
+                        stopped = true                     // решту цієї фрази вже не виконуємо
+                        main.post { if (alive) onStop() }
+                    }
+                }
+            } catch (e: Throwable) {                       // бібліотека рідна: бувають і не Exception
+                if (alive) main.post {
+                    if (ear === this) ear = null
+                    onState("Голос не працює: ${e.message ?: e.javaClass.simpleName}")
+                }
+            } finally {
+                try {
+                    mic?.stop()
+                } catch (_: IllegalStateException) {
+                }
+                mic?.release()
+                commands?.close()
+                free?.close()
+                model?.close()
+            }
+        }
+
+        private fun hear(text: String, already: Boolean) {
+            val echo = talking()
+            main.post {
+                if (!alive) return@post
+                // поки робот говорить, він чує сам себе: тоді діє лише СТОП
+                if (Commands.isStop(text)) {
+                    if (!already) onStop()
+                } else if (!echo && !already) onText(text)
+            }
+        }
+
+        private fun knownWords(): Set<String>? {
+            val f = File(modelDir, "graph/words.txt")
+            return if (!f.exists()) null else f.useLines { l -> l.map { it.substringBefore(' ') }.toHashSet() }
+        }
+
+        /** Фраза з невідомим моделі словом лише заважала б: прибираємо її. */
+        private fun json(list: List<String>, words: Set<String>?): String {
+            val good = if (words == null) list else list.filter { p -> p.split(" ").all { it in words } }
+            return JSONArray(good + "[unk]").toString()
+        }
+    }
+
+    // ==================== Говоримо ====================
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var waiting: String? = null
+    @Volatile private var speakingUntil = 0L
+
+    /** false - на телефоні нема українського голосу. */
+    var hasUkrainian = true
+        private set
+
+    private fun talking() = System.currentTimeMillis() < speakingUntil
+
+    fun openMouth() {
+        if (tts != null) return
+        tts = TextToSpeech(context) { status ->
+            main.post {
+                val t = tts ?: return@post
+                hasUkrainian = status == TextToSpeech.SUCCESS && t.setLanguage(Locale("uk", "UA")) >= TextToSpeech.LANG_AVAILABLE
+                ttsReady = status == TextToSpeech.SUCCESS
+                waiting?.let { say(it) }
+                waiting = null
+            }
+        }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {
+                speakingUntil = System.currentTimeMillis() + 15_000
+            }
+
+            override fun onDone(id: String?) {
+                speakingUntil = System.currentTimeMillis() + TAIL_MS
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(id: String?) = onDone(id)
+
+            override fun onStop(id: String?, interrupted: Boolean) = onDone(id)
+        })
+    }
+
+    fun say(text: String) {
+        if (!answer) return
+        val t = tts
+        if (t == null || !ttsReady) {
+            waiting = text
+            openMouth()
+            return
+        }
+        if (!hasUkrainian) return
+        // слова «стоп» у відповіді бути не може: робот почув би сам себе
+        val clean = text.split(" ").filterNot { Commands.isStop(it) }.joinToString(" ")
+        if (clean.isBlank()) return
+        t.setSpeechRate(rate / 100f)
+        t.setPitch(pitch / 100f)
+        // якщо рушій не повідомить про кінець, через 15 с усе одно почнемо слухати
+        speakingUntil = System.currentTimeMillis() + 15_000
+        val b = Bundle()
+        b.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume / 100f)
+        if (t.speak(clean, TextToSpeech.QUEUE_FLUSH, b, "say") != TextToSpeech.SUCCESS) speakingUntil = 0
+    }
+
+    fun close() {
+        stopListening()
+        tts?.shutdown()
+        tts = null
+        ttsReady = false
+    }
+}

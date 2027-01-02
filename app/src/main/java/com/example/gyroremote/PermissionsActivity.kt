@@ -77,6 +77,14 @@ class PermissionsActivity : AppCompatActivity() {
         items += Item("Камера", "бачити кімнату й мітки", granted(Manifest.permission.CAMERA), "Дозволити") {
             ask.launch(arrayOf(Manifest.permission.CAMERA))
         }
+        items += Item("Мікрофон", "голосові команди. Звук не виходить за межі телефона", granted(Manifest.permission.RECORD_AUDIO), "Дозволити") {
+            ask.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+            items += Item("Пам'ять", "зберігати карти в папку GiroNavi", granted(Manifest.permission.WRITE_EXTERNAL_STORAGE), "Дозволити") {
+                ask.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            }
+        }
         val ar = ArCoreApk.getInstance().checkAvailability(this)
         if (ar.isTransient) list.postDelayed({ if (!isFinishing) refresh() }, 500)
         val arText = when (ar) {
@@ -135,7 +143,7 @@ class PermissionsActivity : AppCompatActivity() {
             })
             list.addView(row)
         }
-        val missing = (listOf(Manifest.permission.CAMERA) + bluetoothPermissions()).filter { !granted(it) }
+        val missing = (listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO) + bluetoothPermissions()).filter { !granted(it) }
         if (missing.isNotEmpty()) list.addView(MaterialButton(this).apply {
             text = "Дозволити все"
             isAllCaps = false
